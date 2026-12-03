@@ -22,6 +22,21 @@ const formatLocalDate = (dateObj) => {
   return `${year}-${month}-${day}`;
 };
 
+const formatDisplayDate = (dateStr) => {
+  if (!dateStr) return 'N/R';
+  const str = String(dateStr).trim();
+  const match = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) {
+    return `${match[3]}-${match[2]}-${match[1]}`;
+  }
+  return str;
+};
+
+const formatDatesInText = (text) => {
+  if (!text) return '';
+  return String(text).replace(/\b(\d{4})-(\d{2})-(\d{2})\b/g, '$3-$2-$1');
+};
+
 const addBusinessDays = (startDate, businessDays) => {
   const result = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate());
   let added = 0;
@@ -40,6 +55,38 @@ const isWeekendDate = (dateStr) => {
   const d = new Date(`${dateStr}T00:00:00`);
   const day = d.getDay();
   return day === 0 || day === 6;
+};
+
+// --- UTILIDADES DE RUT CHILENO ---
+const limpiarRut = (rut) => (rut || '').replace(/[^0-9kK]/g, '').toUpperCase();
+
+const formatearRutChileno = (valor) => {
+  const limpio = limpiarRut(valor);
+  if (!limpio) return '';
+  if (limpio.length === 1) return limpio;
+  const cuerpo = limpio.slice(0, -1);
+  const dv = limpio.slice(-1);
+  const cuerpoFormateado = cuerpo.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  return `${cuerpoFormateado}-${dv}`;
+};
+
+const validarRutChileno = (rut) => {
+  const limpio = limpiarRut(rut);
+  if (limpio.length < 7 || limpio.length > 9) return false;
+  const cuerpo = limpio.slice(0, -1);
+  const dv = limpio.slice(-1);
+  if (!/^\d+$/.test(cuerpo) || Number(cuerpo) < 500000) return false;
+
+  let suma = 0;
+  let multiplicador = 2;
+  for (let i = cuerpo.length - 1; i >= 0; i--) {
+    suma += parseInt(cuerpo[i], 10) * multiplicador;
+    multiplicador = multiplicador === 7 ? 2 : multiplicador + 1;
+  }
+
+  const resto = 11 - (suma % 11);
+  const dvEsperado = resto === 11 ? '0' : resto === 10 ? 'K' : String(resto);
+  return dv === dvEsperado;
 };
 
 // --- UTILIDADES DE MAPA INTERACTIVO LEAFLET ---
@@ -125,6 +172,11 @@ const createEmptyExtraPassenger = (index) => ({
   dieta: '',
 });
 
+const getNotifKey = (n) =>
+  n.id !== undefined && n.id !== null
+    ? `id:${n.id}`
+    : `${n.categoria || ''}|${n.titulo || ''}|${n.mensaje || ''}`;
+
 const AdminDashboard = () => {
   const [vistaActiva, setVistaActiva] = useState('asignaciones');
   const [busqueda, setBusqueda] = useState('');
@@ -146,6 +198,7 @@ const AdminDashboard = () => {
   const [formData, setFormData] = useState({});
   const [pasajerosAdicionales, setPasajerosAdicionales] = useState([]);
   const [guardandoReserva, setGuardandoReserva] = useState(false);
+  const [rutError, setRutError] = useState('');
 
   // Estados para consulta de patente chilena en Flota
   const [consultandoPatente, setConsultandoPatente] = useState(false);
@@ -205,7 +258,11 @@ const AdminDashboard = () => {
       if (rTar.ok) setTarifas(await rTar.json());
       if (rVeh.ok) setVehiculos(await rVeh.json());
       if (rCond.ok) setConductores(await rCond.json());
-      if (rNotif.ok) setNotificaciones(await rNotif.json());
+      if (rNotif.ok) {
+        const rawNotifs = await rNotif.json();
+        const dismissed = JSON.parse(localStorage.getItem('dismissed_notifications') || '[]');
+        setNotificaciones(rawNotifs.filter((n) => !dismissed.includes(getNotifKey(n))));
+      }
     } catch (err) {
       console.error('Error cargando datos desde PostgreSQL:', err);
       setErrorConexion('No se pudieron cargar los datos desde el servidor. Verifica que Render esté activo e intenta recargar.');
@@ -226,6 +283,7 @@ const AdminDashboard = () => {
     setFormData({});
     setPasajerosAdicionales([]);
     setPatenteStatusMsg('');
+    setRutError('');
   };
 
   // --- CONSULTA DE PATENTE CHILENA ---
@@ -414,6 +472,7 @@ const AdminDashboard = () => {
     setEditId(null);
     setPasajerosAdicionales([]);
     setPatenteStatusMsg('');
+    setRutError('');
     setMapSearchQuery('');
     setMapStatusMsg('Haz clic en el mapa, arrastra el pin o busca una dirección para fijar el punto de pick-up.');
     if (vistaActiva === 'reservas') {
@@ -442,6 +501,7 @@ const AdminDashboard = () => {
   const abrirEditar = (item) => {
     setEditId(item.id);
     setPatenteStatusMsg('');
+    setRutError('');
     if (vistaActiva === 'reservas') {
       const matchedTarifa = tarifas.find(
         (t) => (t.servicio || '').toLowerCase() === (item.destino || '').toLowerCase()
@@ -463,6 +523,11 @@ const AdminDashboard = () => {
         anio: item.anio || '',
         tipo_vehiculo: tipo,
         capacidad_pax: CAPACIDAD_POR_TIPO[tipo] || item.capacidad_pax || 4,
+      });
+    } else if (vistaActiva === 'conductores') {
+      setFormData({
+        ...item,
+        rut_dni: formatearRutChileno(item.rut_dni || ''),
       });
     } else {
       setFormData({ ...item });
@@ -538,7 +603,7 @@ const AdminDashboard = () => {
     e.preventDefault();
 
     if (!formData.fecha_viaje || formData.fecha_viaje < minFechaHabil) {
-      alert(`La fecha de viaje debe ser con al menos 30 días hábiles de anticipación (desde ${minFechaHabil}).`);
+      alert(`La fecha de viaje debe ser con al menos 30 días hábiles de anticipación (desde ${formatDisplayDate(minFechaHabil)}).`);
       return;
     }
 
@@ -651,6 +716,21 @@ const AdminDashboard = () => {
       }
     });
 
+    // Validación específica para Conductores (RUT chileno obligatorio y sin campo disponibilidad en formulario)
+    if (endpoint === 'conductores') {
+      if (!validarRutChileno(payload.rut_dni)) {
+        setRutError('El RUT chileno ingresado no es válido (verifica número y dígito verificador).');
+        alert('El RUT chileno ingresado no es válido. Por favor verifica el número y dígito verificador.');
+        return;
+      }
+      payload.rut_dni = formatearRutChileno(payload.rut_dni);
+      if (!editId) {
+        payload.disponibilidad = 'DISPONIBLE';
+      } else {
+        delete payload.disponibilidad;
+      }
+    }
+
     // Validaciones específicas para Flota de Vehículos
     if (endpoint === 'vehiculos') {
       if (payload.fecha_revision_tecnica && payload.fecha_revision_tecnica < hoyStr) {
@@ -673,6 +753,9 @@ const AdminDashboard = () => {
       payload.marca = payload.marca ? String(payload.marca).trim() : null;
       payload.modelo = payload.modelo ? String(payload.modelo).trim() : null;
       payload.anio = payload.anio !== null && payload.anio !== undefined ? Number(payload.anio) : null;
+      if (!editId && !payload.estado) {
+        payload.estado = 'DISPONIBLE';
+      }
       delete payload.conductor_actual;
     }
 
@@ -690,6 +773,7 @@ const AdminDashboard = () => {
         setEditId(null);
         setFormData({});
         setPatenteStatusMsg('');
+        setRutError('');
         cargarTodo();
       } else {
         const err = await res.json();
@@ -728,6 +812,64 @@ const AdminDashboard = () => {
     }
   };
 
+  // Cambio rápido de estado en tabla sin editar registro (Conductores y Flota)
+  const actualizarEstadoRapido = async (endpoint, id, campo, nuevoValor) => {
+    try {
+      const res = await fetch(`${API_BASE}/manage/${endpoint}/${id}/`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ [campo]: nuevoValor }),
+      });
+      if (res.ok) {
+        const updated = await res.json().catch(() => ({}));
+        if (endpoint === 'conductores') {
+          setConductores((prev) =>
+            prev.map((item) => (item.id === id ? { ...item, ...updated, [campo]: nuevoValor } : item))
+          );
+        } else if (endpoint === 'vehiculos') {
+          setVehiculos((prev) =>
+            prev.map((item) => (item.id === id ? { ...item, ...updated, [campo]: nuevoValor } : item))
+          );
+        }
+      } else {
+        const err = await res.json().catch(() => ({}));
+        alert('Error al actualizar estado: ' + JSON.stringify(err));
+      }
+    } catch (error) {
+      console.error('Error actualizando estado:', error);
+      alert('Error de conexión con el servidor al cambiar el estado.');
+    }
+  };
+
+  // Eliminación de notificaciones
+  const eliminarNotificacion = async (notif) => {
+    const key = getNotifKey(notif);
+    const dismissed = JSON.parse(localStorage.getItem('dismissed_notifications') || '[]');
+    if (!dismissed.includes(key)) {
+      localStorage.setItem('dismissed_notifications', JSON.stringify([...dismissed, key]));
+    }
+    setNotificaciones((prev) => prev.filter((item) => getNotifKey(item) !== key));
+
+    if (notif.id !== undefined && notif.id !== null) {
+      try {
+        await fetch(`${API_BASE}/dashboard/notificaciones/${notif.id}/`, { method: 'DELETE' });
+      } catch {
+        // Ignorar si la ruta de notificaciones es generada dinámicamente
+      }
+    }
+  };
+
+  const eliminarTodasNotificaciones = () => {
+    if (!window.confirm('¿Estás seguro de borrar todas las notificaciones activas?')) return;
+    const dismissed = JSON.parse(localStorage.getItem('dismissed_notifications') || '[]');
+    const nuevasKeys = notificaciones.map(getNotifKey);
+    const merged = Array.from(new Set([...dismissed, ...nuevasKeys]));
+    localStorage.setItem('dismissed_notifications', JSON.stringify(merged));
+    setNotificaciones([]);
+  };
+
   // --- RENDERIZADO DE FORMULARIOS CRUD ---
   const renderFormularioCRUD = () => {
     if (!mostrarForm || !puedeEditarTabla(vistaActiva)) return null;
@@ -740,11 +882,12 @@ const AdminDashboard = () => {
           </h5>
           <button
             type="button"
-            className="btn btn-sm btn-outline-secondary rounded-0"
+            className="btn btn-sm btn-outline-light rounded-0"
             onClick={() => {
               setMostrarForm(false);
               setPasajerosAdicionales([]);
               setPatenteStatusMsg('');
+              setRutError('');
             }}
           >
             <i className="bi bi-x-lg"></i>
@@ -880,7 +1023,7 @@ const AdminDashboard = () => {
 
               <div className="col-md-4">
                 <label className="small text-uppercase text-light opacity-75">
-                  Costo Total (USD) <span className="text-muted">(Automático / Editable)</span>
+                  Costo Total (USD) <span className="text-light opacity-75">(Automático / Editable)</span>
                 </label>
                 <input
                   type="number"
@@ -1032,7 +1175,7 @@ const AdminDashboard = () => {
                 <span className="text-white fw-semibold d-block">
                   {formData.punto_pickup || 'Ningún punto marcado aún en el mapa.'}
                 </span>
-                <small className="text-muted">{mapStatusMsg}</small>
+                <small className="text-light opacity-75">{mapStatusMsg}</small>
               </div>
             </div>
 
@@ -1233,34 +1376,60 @@ const AdminDashboard = () => {
           </form>
         )}
 
-        {/* FORMULARIO CONDUCTORES (SOLO ADMIN) */}
+        {/* FORMULARIO CONDUCTORES (SOLO ADMIN - SIN CAMPO DISPONIBILIDAD Y CON VALIDACIÓN DE RUT CHILENO) */}
         {vistaActiva === 'conductores' && isAdmin && (
           <form onSubmit={(e) => guardarRegistro(e, 'conductores')}>
             <div className="row g-3">
               <div className="col-md-4">
                 <label className="small text-uppercase text-light opacity-75">Nombre Completo</label>
-                <input type="text" className="form-control bg-black text-white border-secondary rounded-0" value={formData.nombre || ''} onChange={e => setFormData({ ...formData, nombre: e.target.value })} required />
+                <input
+                  type="text"
+                  className="form-control bg-black text-white border-secondary rounded-0"
+                  value={formData.nombre || ''}
+                  onChange={(e) => setFormData({ ...formData, nombre: e.target.value })}
+                  required
+                />
               </div>
               <div className="col-md-3">
-                <label className="small text-uppercase text-light opacity-75">RUT / DNI</label>
-                <input type="text" className="form-control bg-black text-white border-secondary rounded-0" value={formData.rut_dni || ''} onChange={e => setFormData({ ...formData, rut_dni: e.target.value })} required />
-              </div>
-              <div className="col-md-3">
-                <label className="small text-uppercase text-light opacity-75">Teléfono</label>
-                <input type="text" className="form-control bg-black text-white border-secondary rounded-0" value={formData.telefono || ''} onChange={e => setFormData({ ...formData, telefono: e.target.value })} required />
+                <label className="small text-uppercase text-light opacity-75">RUT Chileno</label>
+                <input
+                  type="text"
+                  maxLength={12}
+                  placeholder="Ej: 12.345.678-9"
+                  className={`form-control bg-black text-white rounded-0 ${rutError ? 'border-danger' : 'border-secondary'}`}
+                  value={formData.rut_dni || ''}
+                  onChange={(e) => {
+                    const formateado = formatearRutChileno(e.target.value);
+                    setFormData({ ...formData, rut_dni: formateado });
+                    if (limpiarRut(formateado).length >= 7 && !validarRutChileno(formateado)) {
+                      setRutError('RUT chileno inválido.');
+                    } else {
+                      setRutError('');
+                    }
+                  }}
+                  required
+                />
+                {rutError && <small className="text-danger d-block mt-1">{rutError}</small>}
               </div>
               <div className="col-md-2">
-                <label className="small text-uppercase text-light opacity-75">Disponibilidad</label>
-                <select className="form-select bg-black text-white border-secondary rounded-0" value={formData.disponibilidad || 'DISPONIBLE'} onChange={e => setFormData({ ...formData, disponibilidad: e.target.value })}>
-                  <option value="DISPONIBLE">Disponible</option>
-                  <option value="EN_RUTA">En Ruta</option>
-                  <option value="LICENCIA">De Licencia</option>
-                  <option value="NO_DISPONIBLE">No Disponible</option>
-                </select>
+                <label className="small text-uppercase text-light opacity-75">Teléfono</label>
+                <input
+                  type="text"
+                  className="form-control bg-black text-white border-secondary rounded-0"
+                  value={formData.telefono || ''}
+                  onChange={(e) => setFormData({ ...formData, telefono: e.target.value })}
+                  required
+                />
               </div>
-              <div className="col-md-4">
+              <div className="col-md-3">
                 <label className="small text-uppercase text-light opacity-75">Vencimiento Licencia</label>
-                <input type="date" className="form-control bg-black text-white border-secondary rounded-0" value={formData.vencimiento_licencia || ''} onChange={e => setFormData({ ...formData, vencimiento_licencia: e.target.value })} required />
+                <input
+                  type="date"
+                  className="form-control bg-black text-white border-secondary rounded-0"
+                  value={formData.vencimiento_licencia || ''}
+                  onChange={(e) => setFormData({ ...formData, vencimiento_licencia: e.target.value })}
+                  required
+                />
               </div>
             </div>
             <button type="submit" className="btn rounded-0 fw-bold text-uppercase mt-3 px-4" style={{ backgroundColor: 'var(--tp-gold)', color: '#000' }}>
@@ -1289,21 +1458,41 @@ const AdminDashboard = () => {
       case 'notificaciones':
         return (
           <div className="p-3 row g-3">
+            {notificaciones.length > 0 && (
+              <div className="col-12 d-flex justify-content-end">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline-danger rounded-0 text-uppercase fw-bold"
+                  style={{ fontSize: '0.75rem' }}
+                  onClick={eliminarTodasNotificaciones}
+                >
+                  <i className="bi bi-trash me-1"></i>Borrar Todas
+                </button>
+              </div>
+            )}
             {notificaciones.length > 0 ? notificaciones.map((n, idx) => (
-              <div key={idx} className="col-12">
+              <div key={getNotifKey(n) || idx} className="col-12">
                 <div className={`p-3 border rounded-0 bg-dark d-flex align-items-center justify-content-between border-${n.tipo}`}>
                   <div className="d-flex align-items-center">
                     <i className={`bi bi-exclamation-triangle-fill fs-3 me-3 text-${n.tipo}`}></i>
                     <div>
                       <span className={`badge rounded-0 bg-${n.tipo} text-uppercase mb-1`}>{n.categoria}</span>
-                      <h6 className="mb-1 fw-bold text-white">{n.titulo}</h6>
-                      <p className="mb-0 small text-light opacity-75">{n.mensaje}</p>
+                      <h6 className="mb-1 fw-bold text-white">{formatDatesInText(n.titulo)}</h6>
+                      <p className="mb-0 small text-light opacity-75">{formatDatesInText(n.mensaje)}</p>
                     </div>
                   </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline-danger rounded-0 ms-3 flex-shrink-0"
+                    onClick={() => eliminarNotificacion(n)}
+                    title="Borrar notificación"
+                  >
+                    <i className="bi bi-trash"></i>
+                  </button>
                 </div>
               </div>
             )) : (
-              <div className="col-12 text-center py-5 text-muted">No hay alertas activas en este momento.</div>
+              <div className="col-12 text-center py-5 text-light opacity-75">No hay alertas activas en este momento.</div>
             )}
           </div>
         );
@@ -1334,7 +1523,9 @@ const AdminDashboard = () => {
                     <td>Reserva #{a.solicitud}</td>
                     <td className="small">
                       <span className="d-block text-white fw-semibold">{a.solicitud_detalles?.destino || 'Servicio'}</span>
-                      <span className="text-muted">{a.solicitud_detalles?.fecha_viaje}</span>
+                      <span style={{ color: '#adb5bd' }}>
+                        {a.solicitud_detalles?.fecha_viaje ? formatDisplayDate(a.solicitud_detalles.fecha_viaje) : ''}
+                      </span>
                     </td>
                     <td>
                       <select
@@ -1372,7 +1563,7 @@ const AdminDashboard = () => {
                     </td>
                   </tr>
                 )) : (
-                  <tr><td colSpan="6" className="text-center py-4 opacity-50">No hay asignaciones operativas registradas.</td></tr>
+                  <tr><td colSpan="6" className="text-center py-4 text-light opacity-75">No hay asignaciones operativas registradas.</td></tr>
                 )}
               </tbody>
             </table>
@@ -1406,7 +1597,7 @@ const AdminDashboard = () => {
                     <td className="fw-bold">#{r.id}</td>
                     <td>{r.cliente_detalles?.nombre || `Cliente #${r.cliente}`}</td>
                     <td>{r.tipo_servicio} - {r.destino}</td>
-                    <td>{r.fecha_viaje}</td>
+                    <td>{formatDisplayDate(r.fecha_viaje)}</td>
                     <td>{r.cantidad_pasajeros}</td>
                     <td className="fw-bold">${r.costo_total}</td>
                     <td>
@@ -1424,7 +1615,7 @@ const AdminDashboard = () => {
                     </td>
                   </tr>
                 )) : (
-                  <tr><td colSpan="8" className="text-center py-4 opacity-50">No hay reservas registradas.</td></tr>
+                  <tr><td colSpan="8" className="text-center py-4 text-light opacity-75">No hay reservas registradas.</td></tr>
                 )}
               </tbody>
             </table>
@@ -1459,7 +1650,7 @@ const AdminDashboard = () => {
                     <td className="fw-semibold text-white">{c.nombre}</td>
                     <td className="small">
                       <span className="d-block">{c.email}</span>
-                      <span className="text-muted">{c.telefono}</span>
+                      <span style={{ color: '#adb5bd' }}>{c.telefono}</span>
                     </td>
                     <td>{c.nacionalidad}</td>
                     <td>{c.edad}</td>
@@ -1474,7 +1665,7 @@ const AdminDashboard = () => {
                     </td>
                   </tr>
                 )) : (
-                  <tr><td colSpan="7" className="text-center py-4 opacity-50">No hay clientes registrados.</td></tr>
+                  <tr><td colSpan="7" className="text-center py-4 text-light opacity-75">No hay clientes registrados.</td></tr>
                 )}
               </tbody>
             </table>
@@ -1520,7 +1711,7 @@ const AdminDashboard = () => {
                     )}
                   </tr>
                 )) : (
-                  <tr><td colSpan={isAdmin ? 8 : 7} className="text-center py-4 opacity-50">No hay tarifas registradas.</td></tr>
+                  <tr><td colSpan={isAdmin ? 8 : 7} className="text-center py-4 text-light opacity-75">No hay tarifas registradas.</td></tr>
                 )}
               </tbody>
             </table>
@@ -1549,29 +1740,70 @@ const AdminDashboard = () => {
                   <th>Rev. Técnica</th>
                   <th>SOAP</th>
                   <th>Permiso Circulación</th>
+                  <th>Estado</th>
                   {isAdmin && <th>Acciones</th>}
                 </tr>
               </thead>
               <tbody>
-                {vehFiltrados.length > 0 ? vehFiltrados.map(v => (
-                  <tr key={v.id}>
-                    <td className="fw-bold text-white">{v.patente}</td>
-                    <td>{[v.marca, v.modelo].filter(Boolean).join(' ') || 'N/R'}</td>
-                    <td>{v.anio || 'N/R'}</td>
-                    <td>{v.tipo_vehiculo}</td>
-                    <td>{v.capacidad_pax} Pax</td>
-                    <td>{v.fecha_revision_tecnica}</td>
-                    <td>{v.fecha_soap || 'N/R'}</td>
-                    <td>{v.fecha_permiso_circulacion || 'N/R'}</td>
-                    {isAdmin && (
+                {vehFiltrados.length > 0 ? vehFiltrados.map(v => {
+                  const campoEstadoVehiculo = Object.prototype.hasOwnProperty.call(v, 'disponibilidad')
+                    ? 'disponibilidad'
+                    : 'estado';
+                  const estadoActual = v[campoEstadoVehiculo] || 'DISPONIBLE';
+                  return (
+                    <tr key={v.id}>
+                      <td className="fw-bold text-white">{v.patente}</td>
+                      <td>{[v.marca, v.modelo].filter(Boolean).join(' ') || 'N/R'}</td>
+                      <td>{v.anio || 'N/R'}</td>
+                      <td>{v.tipo_vehiculo}</td>
+                      <td>{v.capacidad_pax} Pax</td>
+                      <td>{formatDisplayDate(v.fecha_revision_tecnica)}</td>
+                      <td>{formatDisplayDate(v.fecha_soap)}</td>
+                      <td>{formatDisplayDate(v.fecha_permiso_circulacion)}</td>
                       <td>
-                        <button className="btn btn-sm btn-outline-warning rounded-0 me-1" onClick={() => abrirEditar(v)}><i className="bi bi-pencil"></i></button>
-                        <button className="btn btn-sm btn-outline-danger rounded-0" onClick={() => eliminarRegistro('vehiculos', v.id)}><i className="bi bi-trash"></i></button>
+                        {isAdmin ? (
+                          <select
+                            className={`form-select form-select-sm rounded-0 fw-bold ${
+                              estadoActual === 'DISPONIBLE'
+                                ? 'bg-success text-white border-success'
+                                : estadoActual === 'EN_RUTA'
+                                ? 'bg-warning text-dark border-warning'
+                                : 'bg-danger text-white border-danger'
+                            }`}
+                            value={estadoActual}
+                            onChange={(e) =>
+                              actualizarEstadoRapido('vehiculos', v.id, campoEstadoVehiculo, e.target.value)
+                            }
+                          >
+                            <option value="DISPONIBLE">DISPONIBLE</option>
+                            <option value="EN_RUTA">EN RUTA</option>
+                            <option value="MANTENCION">EN MANTENCIÓN</option>
+                            <option value="NO_DISPONIBLE">NO DISPONIBLE</option>
+                          </select>
+                        ) : (
+                          <span
+                            className={`badge rounded-0 ${
+                              estadoActual === 'DISPONIBLE'
+                                ? 'bg-success'
+                                : estadoActual === 'EN_RUTA'
+                                ? 'bg-warning text-dark'
+                                : 'bg-danger'
+                            }`}
+                          >
+                            {estadoActual}
+                          </span>
+                        )}
                       </td>
-                    )}
-                  </tr>
-                )) : (
-                  <tr><td colSpan={isAdmin ? 9 : 8} className="text-center py-4 opacity-50">No hay vehículos registrados en la flota.</td></tr>
+                      {isAdmin && (
+                        <td>
+                          <button className="btn btn-sm btn-outline-warning rounded-0 me-1" onClick={() => abrirEditar(v)}><i className="bi bi-pencil"></i></button>
+                          <button className="btn btn-sm btn-outline-danger rounded-0" onClick={() => eliminarRegistro('vehiculos', v.id)}><i className="bi bi-trash"></i></button>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                }) : (
+                  <tr><td colSpan={isAdmin ? 10 : 9} className="text-center py-4 text-light opacity-75">No hay vehículos registrados en la flota.</td></tr>
                 )}
               </tbody>
             </table>
@@ -1589,7 +1821,7 @@ const AdminDashboard = () => {
             <table className="table table-dark table-hover table-bordered border-secondary rounded-0 align-middle mb-0">
               <thead style={{ backgroundColor: '#0a0a0a' }}>
                 <tr className="text-uppercase small" style={{ color: 'var(--tp-gold)', letterSpacing: '1px' }}>
-                  <th>RUT / DNI</th>
+                  <th>RUT</th>
                   <th>Nombre</th>
                   <th>Teléfono</th>
                   <th>Venc. Licencia</th>
@@ -1600,14 +1832,35 @@ const AdminDashboard = () => {
               <tbody>
                 {condFiltrados.length > 0 ? condFiltrados.map(c => (
                   <tr key={c.id}>
-                    <td>{c.rut_dni}</td>
+                    <td>{formatearRutChileno(c.rut_dni)}</td>
                     <td className="fw-bold text-white">{c.nombre}</td>
                     <td>{c.telefono}</td>
-                    <td>{c.vencimiento_licencia}</td>
+                    <td>{formatDisplayDate(c.vencimiento_licencia)}</td>
                     <td>
-                      <span className={`badge rounded-0 ${c.disponibilidad === 'DISPONIBLE' ? 'bg-success' : 'bg-warning text-dark'}`}>
-                        {c.disponibilidad}
-                      </span>
+                      {isAdmin ? (
+                        <select
+                          className={`form-select form-select-sm rounded-0 fw-bold ${
+                            c.disponibilidad === 'DISPONIBLE'
+                              ? 'bg-success text-white border-success'
+                              : c.disponibilidad === 'EN_RUTA'
+                              ? 'bg-warning text-dark border-warning'
+                              : 'bg-danger text-white border-danger'
+                          }`}
+                          value={c.disponibilidad || 'DISPONIBLE'}
+                          onChange={(e) =>
+                            actualizarEstadoRapido('conductores', c.id, 'disponibilidad', e.target.value)
+                          }
+                        >
+                          <option value="DISPONIBLE">DISPONIBLE</option>
+                          <option value="EN_RUTA">EN RUTA</option>
+                          <option value="LICENCIA">CON LICENCIA</option>
+                          <option value="NO_DISPONIBLE">NO DISPONIBLE</option>
+                        </select>
+                      ) : (
+                        <span className={`badge rounded-0 ${c.disponibilidad === 'DISPONIBLE' ? 'bg-success' : 'bg-warning text-dark'}`}>
+                          {c.disponibilidad}
+                        </span>
+                      )}
                     </td>
                     {isAdmin && (
                       <td>
@@ -1617,7 +1870,7 @@ const AdminDashboard = () => {
                     )}
                   </tr>
                 )) : (
-                  <tr><td colSpan={isAdmin ? 6 : 5} className="text-center py-4 opacity-50">No hay conductores registrados.</td></tr>
+                  <tr><td colSpan={isAdmin ? 6 : 5} className="text-center py-4 text-light opacity-75">No hay conductores registrados.</td></tr>
                 )}
               </tbody>
             </table>
@@ -1655,7 +1908,11 @@ const AdminDashboard = () => {
   };
 
   return (
-    <div className="d-flex" style={{ minHeight: '100vh', backgroundColor: '#121212' }}>
+    <div
+      className="d-flex"
+      data-bs-theme="dark"
+      style={{ minHeight: '100vh', backgroundColor: '#121212', colorScheme: 'dark' }}
+    >
       
       {/* SIDEBAR */}
       <aside className="d-flex flex-column border-end border-secondary" style={{ width: '280px', backgroundColor: '#0a0a0a', flexShrink: 0 }}>
@@ -1677,13 +1934,13 @@ const AdminDashboard = () => {
               {isAdmin ? 'Admin' : 'Operador'}
             </span>
           </div>
-          <small className="text-muted d-block" style={{ fontSize: '0.72rem' }}>
+          <small className="d-block" style={{ fontSize: '0.72rem', color: '#adb5bd' }}>
             {isAdmin ? 'Acceso CRUD total habilitado' : 'CRUD en Clientes y Reservas'}
           </small>
         </div>
 
         <div className="px-3 py-4 flex-grow-1 overflow-auto">
-          <div className="text-uppercase fw-bold px-2 mb-2" style={{ fontSize: '0.68rem', color: '#6c757d', letterSpacing: '1.5px' }}>
+          <div className="text-uppercase fw-bold px-2 mb-2" style={{ fontSize: '0.68rem', color: '#adb5bd', letterSpacing: '1.5px' }}>
             Operaciones Diarias
           </div>
           <ul className="nav flex-column mb-4">
@@ -1696,7 +1953,7 @@ const AdminDashboard = () => {
                     className="btn w-100 text-start rounded-0 d-flex align-items-center justify-content-between py-2 px-3"
                     style={{
                       backgroundColor: activo ? '#1c1c1c' : 'transparent',
-                      color: activo ? 'var(--tp-gold)' : '#d0d0d0',
+                      color: activo ? 'var(--tp-gold)' : '#e0e0e0',
                       borderLeft: activo ? '3px solid var(--tp-gold)' : '3px solid transparent',
                       fontWeight: activo ? '700' : '500',
                       fontSize: '0.88rem',
@@ -1713,7 +1970,7 @@ const AdminDashboard = () => {
             })}
           </ul>
 
-          <div className="text-uppercase fw-bold px-2 mb-2" style={{ fontSize: '0.68rem', color: '#6c757d', letterSpacing: '1.5px' }}>
+          <div className="text-uppercase fw-bold px-2 mb-2" style={{ fontSize: '0.68rem', color: '#adb5bd', letterSpacing: '1.5px' }}>
             Catálogo & Recursos
           </div>
           <ul className="nav flex-column">
@@ -1726,7 +1983,7 @@ const AdminDashboard = () => {
                     className="btn w-100 text-start rounded-0 d-flex align-items-center justify-content-between py-2 px-3"
                     style={{
                       backgroundColor: activo ? '#1c1c1c' : 'transparent',
-                      color: activo ? 'var(--tp-gold)' : '#d0d0d0',
+                      color: activo ? 'var(--tp-gold)' : '#e0e0e0',
                       borderLeft: activo ? '3px solid var(--tp-gold)' : '3px solid transparent',
                       fontWeight: activo ? '700' : '500',
                       fontSize: '0.88rem',
@@ -1735,7 +1992,7 @@ const AdminDashboard = () => {
                   >
                     <span><i className={`bi ${item.icon} me-3`}></i>{item.label}</span>
                     {!item.editable && (
-                      <i className="bi bi-lock-fill text-secondary small" title="Solo lectura para Operador"></i>
+                      <i className="bi bi-lock-fill text-light opacity-50 small" title="Solo lectura para Operador"></i>
                     )}
                   </button>
                 </li>
@@ -1771,25 +2028,25 @@ const AdminDashboard = () => {
         <div className="row g-3 mb-4">
           <div className="col-6 col-xl-3">
             <div className="p-3 border border-secondary" style={{ backgroundColor: '#181818' }}>
-              <small className="text-uppercase text-muted d-block" style={{ fontSize: '0.7rem', letterSpacing: '1px' }}>Reservas Totales</small>
+              <small className="text-uppercase d-block" style={{ fontSize: '0.72rem', letterSpacing: '1px', color: '#adb5bd' }}>Reservas Totales</small>
               <span className="fs-3 fw-bold text-white">{reservas.length}</span>
             </div>
           </div>
           <div className="col-6 col-xl-3">
             <div className="p-3 border border-secondary" style={{ backgroundColor: '#181818' }}>
-              <small className="text-uppercase text-muted d-block" style={{ fontSize: '0.7rem', letterSpacing: '1px' }}>Alertas Activas</small>
+              <small className="text-uppercase d-block" style={{ fontSize: '0.72rem', letterSpacing: '1px', color: '#adb5bd' }}>Alertas Activas</small>
               <span className="fs-3 fw-bold text-danger">{notificaciones.length}</span>
             </div>
           </div>
           <div className="col-6 col-xl-3">
             <div className="p-3 border border-secondary" style={{ backgroundColor: '#181818' }}>
-              <small className="text-uppercase text-muted d-block" style={{ fontSize: '0.7rem', letterSpacing: '1px' }}>Vehículos en Flota</small>
+              <small className="text-uppercase d-block" style={{ fontSize: '0.72rem', letterSpacing: '1px', color: '#adb5bd' }}>Vehículos en Flota</small>
               <span className="fs-3 fw-bold" style={{ color: 'var(--tp-gold)' }}>{vehiculos.length}</span>
             </div>
           </div>
           <div className="col-6 col-xl-3">
             <div className="p-3 border border-secondary" style={{ backgroundColor: '#181818' }}>
-              <small className="text-uppercase text-muted d-block" style={{ fontSize: '0.7rem', letterSpacing: '1px' }}>Conductores</small>
+              <small className="text-uppercase d-block" style={{ fontSize: '0.72rem', letterSpacing: '1px', color: '#adb5bd' }}>Conductores</small>
               <span className="fs-3 fw-bold text-success">{conductores.length}</span>
             </div>
           </div>
