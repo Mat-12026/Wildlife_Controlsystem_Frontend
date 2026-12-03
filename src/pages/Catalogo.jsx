@@ -84,7 +84,19 @@ const Catalogo = () => {
       
       {/* HEADER & SEARCH / FILTER SECTION */}
       <div className="py-5 text-center border-bottom border-secondary" style={{ backgroundColor: '#0a0a0a' }}>
-        <div className="container mt-4">
+        <div className="container">
+          <div className="d-flex justify-content-start mb-3">
+            <button
+              type="button"
+              onClick={() => navigate('/')}
+              className="btn btn-outline-light btn-sm rounded-0 text-uppercase fw-bold px-3 py-2"
+              style={{ letterSpacing: '1px', fontSize: '0.78rem', borderColor: '#444' }}
+            >
+              <i className="bi bi-arrow-left me-2" style={{ color: 'var(--tp-gold)' }}></i>
+              Back to Home
+            </button>
+          </div>
+
           <p className="text-uppercase mb-2" style={{ color: 'var(--tp-gold)', fontWeight: '700', letterSpacing: '3px', fontSize: '0.85rem' }}>
             OFFICIAL RATE CATALOG 2026-2027
           </p>
