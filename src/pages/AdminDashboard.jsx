@@ -214,8 +214,9 @@ const AdminDashboard = () => {
   const markerRef = useRef(null);
 
   const navigate = useNavigate();
-  const operatorUser = localStorage.getItem('operator_user') || 'Usuario';
-  const storedRole = localStorage.getItem('operator_role');
+  const operatorUser = sessionStorage.getItem('operator_user') || '';
+  const operatorDisplayName = sessionStorage.getItem('operator_name') || operatorUser || 'Usuario';
+  const storedRole = sessionStorage.getItem('operator_role');
   const role = storedRole || (operatorUser.toLowerCase() === 'admin' ? 'admin' : 'operator');
   const isAdmin = role === 'admin';
 
@@ -230,7 +231,7 @@ const AdminDashboard = () => {
   };
 
   const handleLogout = () => {
-    localStorage.clear();
+    sessionStorage.clear();
     navigate('/login');
   };
 
@@ -272,8 +273,12 @@ const AdminDashboard = () => {
   };
 
   useEffect(() => {
+    if (!sessionStorage.getItem('operator_user')) {
+      navigate('/login', { replace: true });
+      return;
+    }
     cargarTodo();
-  }, []);
+  }, [navigate]);
 
   const cambiarTab = (nuevaVista) => {
     setVistaActiva(nuevaVista);
@@ -1929,7 +1934,7 @@ const AdminDashboard = () => {
 
         <div className="p-3 mx-3 mt-3 border border-secondary" style={{ backgroundColor: '#141414' }}>
           <div className="d-flex align-items-center justify-content-between mb-1">
-            <span className="small text-white fw-bold text-truncate">{operatorUser}</span>
+            <span className="small text-white fw-bold text-truncate">{operatorDisplayName}</span>
             <span className={`badge rounded-0 text-uppercase ${isAdmin ? 'text-dark' : 'bg-info text-dark'}`} style={{ backgroundColor: isAdmin ? 'var(--tp-gold)' : undefined, fontSize: '0.65rem' }}>
               {isAdmin ? 'Admin' : 'Operador'}
             </span>

@@ -38,10 +38,12 @@ const Login = () => {
           [data.first_name, data.last_name].filter(Boolean).join(' ').trim() ||
           data.username;
 
-        localStorage.setItem('operator_user', data.username);
-        localStorage.setItem('operator_name', fullName);
+        sessionStorage.setItem('operator_user', data.username);
+        sessionStorage.setItem('operator_name', fullName);
         if (data.role) {
-          localStorage.setItem('operator_role', data.role);
+          sessionStorage.setItem('operator_role', data.role);
+        } else {
+          sessionStorage.removeItem('operator_role');
         }
         navigate('/admin/dashboard');
       } else {
