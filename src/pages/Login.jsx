@@ -33,22 +33,26 @@ const Login = () => {
 
       if (response.ok) {
         const data = await response.json();
+        if (!data.token) {
+          setError('El servidor no devolvió un token de sesión válido. Verifica el despliegue del backend.');
+          return;
+        }
+
         const fullName =
           data.nombre_completo ||
           [data.first_name, data.last_name].filter(Boolean).join(' ').trim() ||
           data.username;
 
-        sessionStorage.setItem('operator_user', data.username);
+        sessionStorage.setItem('auth_token', data.token);
+        sessionStorage.setItem('operator_user', data.login_user || data.username);
         sessionStorage.setItem('operator_name', fullName);
-        if (data.role) {
-          sessionStorage.setItem('operator_role', data.role);
-        } else {
-          sessionStorage.removeItem('operator_role');
-        }
+        sessionStorage.setItem('operator_role', data.role === 'admin' ? 'admin' : 'operator');
         navigate('/admin/dashboard');
+      } else if (response.status === 429) {
+        setError('Demasiados intentos de inicio de sesión. Espera un minuto e inténtalo nuevamente.');
       } else {
-        const errorData = await response.json();
-        setError(errorData.error || 'Credenciales inválidas. Inténtalo nuevamente.');
+        const errorData = await response.json().catch(() => ({}));
+        setError(errorData.error || errorData.detail || 'Credenciales inválidas. Inténtalo nuevamente.');
       }
     } catch (err) {
       console.error('Login Error:', err);
@@ -124,6 +128,7 @@ const Login = () => {
               <input
                 type="text"
                 name="username"
+                autoComplete="username"
                 className="form-control bg-black text-light border-secondary rounded-0"
                 placeholder="ej. admin"
                 onChange={handleChange}
@@ -146,6 +151,7 @@ const Login = () => {
               <input
                 type="password"
                 name="password"
+                autoComplete="current-password"
                 className="form-control bg-black text-light border-secondary rounded-0"
                 placeholder="••••••••"
                 onChange={handleChange}

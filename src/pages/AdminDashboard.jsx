@@ -4,6 +4,25 @@ import { useNavigate } from 'react-router-dom';
 const RAW_API = (import.meta.env.VITE_API_URL || 'https://wildlife-controlsystem-backend.onrender.com/api').replace(/\/+$/, '');
 const API_BASE = RAW_API.endsWith('/api') ? RAW_API : `${RAW_API}/api`;
 
+// Helper autenticado SOLO para el backend propio (nunca usar en APIs externas como Nominatim)
+const apiFetch = async (url, options = {}) => {
+  const token = sessionStorage.getItem('auth_token') || '';
+  const headers = {
+    ...(options.headers || {}),
+    ...(token ? { Authorization: `Token ${token}` } : {}),
+  };
+
+  const res = await fetch(url, { ...options, headers });
+
+  if (res.status === 401) {
+    sessionStorage.clear();
+    if (window.location.pathname !== '/login') {
+      window.location.replace('/login');
+    }
+  }
+  return res;
+};
+
 // --- CAPACIDAD AUTOMÁTICA POR TIPO DE VEHÍCULO ---
 const CAPACIDAD_POR_TIPO = {
   AUTO: 2,
@@ -32,9 +51,34 @@ const formatDisplayDate = (dateStr) => {
   return str;
 };
 
+const formatDisplayDateTime = (isoStr) => {
+  if (!isoStr) return 'Nunca';
+  const date = new Date(isoStr);
+  if (Number.isNaN(date.getTime())) return String(isoStr);
+  const day = String(date.getDate()).padStart(2, '0');
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const year = date.getFullYear();
+  const hours = String(date.getHours()).padStart(2, '0');
+  const minutes = String(date.getMinutes()).padStart(2, '0');
+  return `${day}-${month}-${year} ${hours}:${minutes}`;
+};
+
 const formatDatesInText = (text) => {
   if (!text) return '';
   return String(text).replace(/\b(\d{4})-(\d{2})-(\d{2})\b/g, '$3-$2-$1');
+};
+
+const formatearErrorBackend = (errObj) => {
+  if (!errObj) return 'Error desconocido.';
+  if (typeof errObj === 'string') return errObj;
+  if (errObj.error) return String(errObj.error);
+  if (errObj.detail) return String(errObj.detail);
+  return Object.entries(errObj)
+    .map(([campo, mensajes]) => {
+      const texto = Array.isArray(mensajes) ? mensajes.join(', ') : String(mensajes);
+      return `${campo}: ${texto}`;
+    })
+    .join('\n');
 };
 
 const addBusinessDays = (startDate, businessDays) => {
@@ -147,7 +191,7 @@ const calcularTarifaPaquete = (paquete, cantidadPax) => {
   ];
 
   for (const tier of tiers) {
-    if (pax <= tier.max && tier.val !== null && tier.val !== undefined && tier.val !== '') {
+    if (tier.max >= pax && tier.val !== null && tier.val !== undefined && tier.val !== '') {
       return Number(tier.val);
     }
   }
@@ -177,11 +221,17 @@ const getNotifKey = (n) =>
     ? `id:${n.id}`
     : `${n.categoria || ''}|${n.titulo || ''}|${n.mensaje || ''}`;
 
+const getEstadoVehiculo = (v) =>
+  Object.prototype.hasOwnProperty.call(v, 'disponibilidad')
+    ? v.disponibilidad || 'DISPONIBLE'
+    : v.estado || 'DISPONIBLE';
+
 const AdminDashboard = () => {
-  const [vistaActiva, setVistaActiva] = useState('asignaciones');
+  const [vistaActiva, setVistaActiva] = useState('inicio');
   const [busqueda, setBusqueda] = useState('');
   const [loading, setLoading] = useState(true);
   const [errorConexion, setErrorConexion] = useState('');
+  const [errorUsuarios, setErrorUsuarios] = useState('');
 
   // Datos desde PostgreSQL
   const [asignaciones, setAsignaciones] = useState([]);
@@ -191,6 +241,7 @@ const AdminDashboard = () => {
   const [vehiculos, setVehiculos] = useState([]);
   const [conductores, setConductores] = useState([]);
   const [notificaciones, setNotificaciones] = useState([]);
+  const [usuarios, setUsuarios] = useState([]);
 
   // Estado del formulario CRUD dinámico (Crear / Editar)
   const [mostrarForm, setMostrarForm] = useState(false);
@@ -198,6 +249,7 @@ const AdminDashboard = () => {
   const [formData, setFormData] = useState({});
   const [pasajerosAdicionales, setPasajerosAdicionales] = useState([]);
   const [guardandoReserva, setGuardandoReserva] = useState(false);
+  const [guardandoUsuario, setGuardandoUsuario] = useState(false);
   const [rutError, setRutError] = useState('');
 
   // Estados para consulta de patente chilena en Flota
@@ -217,37 +269,61 @@ const AdminDashboard = () => {
   const operatorUser = sessionStorage.getItem('operator_user') || '';
   const operatorDisplayName = sessionStorage.getItem('operator_name') || operatorUser || 'Usuario';
   const storedRole = sessionStorage.getItem('operator_role');
-  const role = storedRole || (operatorUser.toLowerCase() === 'admin' ? 'admin' : 'operator');
+  const role = storedRole === 'admin' ? 'admin' : 'operator';
   const isAdmin = role === 'admin';
 
   // Fechas límite
   const hoyStr = formatLocalDate(new Date());
   const minFechaHabil = formatLocalDate(addBusinessDays(new Date(), 30));
 
-  // Matriz de permisos: Admin todo; Operador solo Clientes, Reservas y Despacho
+  // Matriz de permisos: Admin todo (incluye cuentas); Operador solo Clientes, Reservas y Despacho
   const puedeEditarTabla = (tabla) => {
-    if (isAdmin) return true;
+    if (isAdmin) {
+      return ['clientes', 'reservas', 'asignaciones', 'tarifas', 'vehiculos', 'conductores', 'usuarios'].includes(tabla);
+    }
     return ['clientes', 'reservas', 'asignaciones'].includes(tabla);
   };
 
-  const handleLogout = () => {
-    sessionStorage.clear();
-    navigate('/login');
+  const handleLogout = async () => {
+    try {
+      if (sessionStorage.getItem('auth_token')) {
+        await apiFetch(`${API_BASE}/logout/`, { method: 'POST' });
+      }
+    } catch {
+      // Aunque falle la red, limpiamos la sesión local
+    } finally {
+      sessionStorage.clear();
+      navigate('/login');
+    }
   };
 
   const cargarTodo = async () => {
     setLoading(true);
     setErrorConexion('');
     try {
-      const [rAsig, rRes, rCli, rTar, rVeh, rCond, rNotif] = await Promise.all([
-        fetch(`${API_BASE}/manage/asignaciones/`),
-        fetch(`${API_BASE}/manage/reservas/`),
-        fetch(`${API_BASE}/manage/clientes/`),
-        fetch(`${API_BASE}/manage/tarifas/`),
-        fetch(`${API_BASE}/manage/vehiculos/`),
-        fetch(`${API_BASE}/manage/conductores/`),
-        fetch(`${API_BASE}/dashboard/notificaciones/`),
-      ]);
+      const peticiones = [
+        apiFetch(`${API_BASE}/manage/asignaciones/`),
+        apiFetch(`${API_BASE}/manage/reservas/`),
+        apiFetch(`${API_BASE}/manage/clientes/`),
+        apiFetch(`${API_BASE}/manage/tarifas/`),
+        apiFetch(`${API_BASE}/manage/vehiculos/`),
+        apiFetch(`${API_BASE}/manage/conductores/`),
+        apiFetch(`${API_BASE}/dashboard/notificaciones/`),
+      ];
+
+      if (isAdmin) {
+        peticiones.push(apiFetch(`${API_BASE}/manage/usuarios/`).catch(() => null));
+      }
+
+      const [rAsig, rRes, rCli, rTar, rVeh, rCond, rNotif, rUsu] = await Promise.all(peticiones);
+
+      if (
+        rAsig.status === 401 ||
+        rRes.status === 401 ||
+        rCli.status === 401
+      ) {
+        return;
+      }
 
       if (!rAsig.ok && !rRes.ok && !rCli.ok) {
         throw new Error(`El servidor respondió con estado ${rRes.status}`);
@@ -264,6 +340,22 @@ const AdminDashboard = () => {
         const dismissed = JSON.parse(localStorage.getItem('dismissed_notifications') || '[]');
         setNotificaciones(rawNotifs.filter((n) => !dismissed.includes(getNotifKey(n))));
       }
+
+      if (isAdmin) {
+        if (rUsu && rUsu.ok) {
+          setUsuarios(await rUsu.json());
+          setErrorUsuarios('');
+        } else if (rUsu && rUsu.status === 403) {
+          setUsuarios([]);
+          setErrorUsuarios('No tienes permisos de administrador para gestionar cuentas de usuario.');
+        } else if (rUsu && rUsu.status === 404) {
+          setUsuarios([]);
+          setErrorUsuarios('El endpoint /api/manage/usuarios/ aún no está habilitado o desplegado en el backend.');
+        } else {
+          setUsuarios([]);
+          setErrorUsuarios('No se pudieron cargar las cuentas de usuario desde el servidor.');
+        }
+      }
     } catch (err) {
       console.error('Error cargando datos desde PostgreSQL:', err);
       setErrorConexion('No se pudieron cargar los datos desde el servidor. Verifica que Render esté activo e intenta recargar.');
@@ -273,7 +365,7 @@ const AdminDashboard = () => {
   };
 
   useEffect(() => {
-    if (!sessionStorage.getItem('operator_user')) {
+    if (!sessionStorage.getItem('operator_user') || !sessionStorage.getItem('auth_token')) {
       navigate('/login', { replace: true });
       return;
     }
@@ -281,6 +373,7 @@ const AdminDashboard = () => {
   }, [navigate]);
 
   const cambiarTab = (nuevaVista) => {
+    if (nuevaVista === 'usuarios' && !isAdmin) return;
     setVistaActiva(nuevaVista);
     setBusqueda('');
     setMostrarForm(false);
@@ -302,8 +395,8 @@ const AdminDashboard = () => {
     setConsultandoPatente(true);
     setPatenteStatusMsg('Consultando datos del vehículo...');
     try {
-      const res = await fetch(`${API_BASE}/vehiculos/consultar-patente/${patenteLimpia}/`);
-      const data = await res.json();
+      const res = await apiFetch(`${API_BASE}/vehiculos/consultar-patente/${patenteLimpia}/`);
+      const data = await res.json().catch(() => ({}));
 
       if (res.ok && data.encontrado) {
         setFormData((prev) => ({
@@ -316,7 +409,7 @@ const AdminDashboard = () => {
         setPatenteStatusMsg('Datos del vehículo completados automáticamente.');
       } else {
         setPatenteStatusMsg(
-          data.mensaje || data.error || 'No se encontraron datos automáticos. Ingresa marca, modelo y año manualmente.'
+          data.mensaje || data.error || data.detail || 'No se encontraron datos automáticos. Ingresa marca, modelo y año manualmente.'
         );
       }
     } catch (err) {
@@ -497,6 +590,18 @@ const AdminDashboard = () => {
         capacidad_pax: CAPACIDAD_POR_TIPO.VAN,
         ...valoresIniciales,
       });
+    } else if (vistaActiva === 'usuarios') {
+      setFormData({
+        username: '',
+        first_name: '',
+        last_name: '',
+        email: '',
+        role: 'operator',
+        is_active: true,
+        password: '',
+        password_confirm: '',
+        ...valoresIniciales,
+      });
     } else {
       setFormData(valoresIniciales);
     }
@@ -533,6 +638,18 @@ const AdminDashboard = () => {
       setFormData({
         ...item,
         rut_dni: formatearRutChileno(item.rut_dni || ''),
+      });
+    } else if (vistaActiva === 'usuarios') {
+      setFormData({
+        id: item.id,
+        username: item.username || '',
+        first_name: item.first_name || '',
+        last_name: item.last_name || '',
+        email: item.email || '',
+        role: item.role || (item.is_superuser || item.is_staff ? 'admin' : 'operator'),
+        is_active: item.is_active !== undefined ? Boolean(item.is_active) : true,
+        password: '',
+        password_confirm: '',
       });
     } else {
       setFormData({ ...item });
@@ -635,7 +752,7 @@ const AdminDashboard = () => {
         const extra = pasajerosAdicionales[i];
         if (!extra.nombre.trim()) continue;
 
-        await fetch(`${API_BASE}/manage/clientes/`, {
+        await apiFetch(`${API_BASE}/manage/clientes/`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -666,7 +783,7 @@ const AdminDashboard = () => {
         estado_reserva: editId ? (formData.estado_reserva || 'RESERVADO') : 'RESERVADO',
       };
 
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method,
         headers: {
           'Content-Type': 'application/json',
@@ -681,14 +798,129 @@ const AdminDashboard = () => {
         setPasajerosAdicionales([]);
         cargarTodo();
       } else {
-        const err = await res.json();
-        alert('Error de validación al guardar reserva: ' + JSON.stringify(err));
+        const err = await res.json().catch(() => ({}));
+        alert('Error de validación al guardar reserva:\n' + formatearErrorBackend(err));
       }
     } catch (error) {
       console.error('Error guardando reserva:', error);
       alert('Error de conexión con el servidor al guardar la reserva.');
     } finally {
       setGuardandoReserva(false);
+    }
+  };
+
+  // Guardado especializado para Cuentas de Usuario (Admin / Operador en auth_user)
+  const guardarUsuario = async (e) => {
+    e.preventDefault();
+    if (!isAdmin) return;
+
+    const usernameLimpio = (formData.username || '').trim();
+    if (!usernameLimpio) {
+      alert('El nombre de usuario es obligatorio.');
+      return;
+    }
+    if (/\s/.test(usernameLimpio)) {
+      alert('El nombre de usuario no puede contener espacios.');
+      return;
+    }
+
+    const password = formData.password || '';
+    const passwordConfirm = formData.password_confirm || '';
+
+    if (!editId && !password) {
+      alert('Debes ingresar una contraseña para crear la cuenta.');
+      return;
+    }
+    if (password && password !== passwordConfirm) {
+      alert('Las contraseñas no coinciden.');
+      return;
+    }
+
+    const payload = {
+      username: usernameLimpio,
+      first_name: (formData.first_name || '').trim(),
+      last_name: (formData.last_name || '').trim(),
+      email: (formData.email || '').trim(),
+      role: formData.role || 'operator',
+      is_active: formData.is_active !== false && String(formData.is_active) !== 'false',
+    };
+
+    if (password) {
+      payload.password = password;
+    }
+
+    const cuentaEditada = editId ? usuarios.find((u) => u.id === editId) : null;
+    const editandoMiCuenta =
+      Boolean(cuentaEditada) &&
+      (cuentaEditada.username || '').toLowerCase() === operatorUser.toLowerCase();
+
+    const url = editId
+      ? `${API_BASE}/manage/usuarios/${editId}/`
+      : `${API_BASE}/manage/usuarios/`;
+    const method = editId ? 'PATCH' : 'POST';
+
+    setGuardandoUsuario(true);
+    try {
+      const res = await apiFetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+
+      if (res.ok) {
+        const saved = await res.json().catch(() => ({}));
+        if (editandoMiCuenta) {
+          const nuevoUser = saved.username || payload.username;
+          const nuevoNombre =
+            saved.nombre_completo ||
+            [saved.first_name, saved.last_name].filter(Boolean).join(' ').trim() ||
+            nuevoUser;
+          sessionStorage.setItem('operator_user', nuevoUser);
+          sessionStorage.setItem('operator_name', nuevoNombre);
+          sessionStorage.setItem('operator_role', saved.role === 'admin' ? 'admin' : 'operator');
+        }
+        setMostrarForm(false);
+        setEditId(null);
+        setFormData({});
+        cargarTodo();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        alert('Error al guardar la cuenta:\n' + formatearErrorBackend(err));
+      }
+    } catch (error) {
+      console.error('Error guardando usuario:', error);
+      alert('Error de conexión con el servidor al guardar la cuenta.');
+    } finally {
+      setGuardandoUsuario(false);
+    }
+  };
+
+  const eliminarUsuario = async (usuario) => {
+    if (!isAdmin) return;
+    if ((usuario.username || '').toLowerCase() === operatorUser.toLowerCase()) {
+      alert('No puedes eliminar tu propia cuenta mientras tienes la sesión abierta.');
+      return;
+    }
+    if (
+      !window.confirm(
+        `¿Estás seguro de eliminar permanentemente la cuenta "${usuario.username}" de la base de datos y del admin de Django?`
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await apiFetch(`${API_BASE}/manage/usuarios/${usuario.id}/`, {
+        method: 'DELETE',
+      });
+      if (res.ok) {
+        cargarTodo();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        alert('No se pudo eliminar la cuenta:\n' + formatearErrorBackend(err));
+      }
+    } catch (error) {
+      console.error('Error eliminando usuario:', error);
+      alert('Error de conexión con el servidor al eliminar la cuenta.');
     }
   };
 
@@ -721,7 +953,7 @@ const AdminDashboard = () => {
       }
     });
 
-    // Validación específica para Conductores (RUT chileno obligatorio y sin campo disponibilidad en formulario)
+    // Validación específica para Conductores
     if (endpoint === 'conductores') {
       if (!validarRutChileno(payload.rut_dni)) {
         setRutError('El RUT chileno ingresado no es válido (verifica número y dígito verificador).');
@@ -765,7 +997,7 @@ const AdminDashboard = () => {
     }
 
     try {
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method,
         headers: {
           'Content-Type': 'application/json',
@@ -781,8 +1013,8 @@ const AdminDashboard = () => {
         setRutError('');
         cargarTodo();
       } else {
-        const err = await res.json();
-        alert('Error de validación: ' + JSON.stringify(err));
+        const err = await res.json().catch(() => ({}));
+        alert('Error de validación:\n' + formatearErrorBackend(err));
       }
     } catch (error) {
       console.error('Error guardando registro:', error);
@@ -793,34 +1025,46 @@ const AdminDashboard = () => {
   const eliminarRegistro = async (endpoint, id) => {
     if (!window.confirm(`¿Estás seguro de eliminar el registro #${id} de PostgreSQL?`)) return;
     try {
-      const res = await fetch(`${API_BASE}/manage/${endpoint}/${id}/`, {
+      const res = await apiFetch(`${API_BASE}/manage/${endpoint}/${id}/`, {
         method: 'DELETE',
       });
-      if (res.ok) cargarTodo();
+      if (res.ok) {
+        cargarTodo();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        alert('No se pudo eliminar el registro:\n' + formatearErrorBackend(err));
+      }
     } catch (error) {
       console.error('Error eliminando registro:', error);
+      alert('Error de conexión con el servidor al eliminar.');
     }
   };
 
   const actualizarAsignacionRapida = async (opId, campo, valor) => {
     try {
-      const res = await fetch(`${API_BASE}/manage/asignaciones/${opId}/`, {
+      const res = await apiFetch(`${API_BASE}/manage/asignaciones/${opId}/`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ [campo]: valor || null }),
       });
-      if (res.ok) cargarTodo();
+      if (res.ok) {
+        cargarTodo();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        alert('No se pudo actualizar el despacho:\n' + formatearErrorBackend(err));
+      }
     } catch (error) {
       console.error('Error actualizando despacho:', error);
+      alert('Error de conexión con el servidor al actualizar el despacho.');
     }
   };
 
   // Cambio rápido de estado en tabla sin editar registro (Conductores y Flota)
   const actualizarEstadoRapido = async (endpoint, id, campo, nuevoValor) => {
     try {
-      const res = await fetch(`${API_BASE}/manage/${endpoint}/${id}/`, {
+      const res = await apiFetch(`${API_BASE}/manage/${endpoint}/${id}/`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -840,7 +1084,7 @@ const AdminDashboard = () => {
         }
       } else {
         const err = await res.json().catch(() => ({}));
-        alert('Error al actualizar estado: ' + JSON.stringify(err));
+        alert('Error al actualizar estado:\n' + formatearErrorBackend(err));
       }
     } catch (error) {
       console.error('Error actualizando estado:', error);
@@ -859,7 +1103,7 @@ const AdminDashboard = () => {
 
     if (notif.id !== undefined && notif.id !== null) {
       try {
-        await fetch(`${API_BASE}/dashboard/notificaciones/${notif.id}/`, { method: 'DELETE' });
+        await apiFetch(`${API_BASE}/dashboard/notificaciones/${notif.id}/`, { method: 'DELETE' });
       } catch {
         // Ignorar si la ruta de notificaciones es generada dinámicamente
       }
@@ -879,11 +1123,22 @@ const AdminDashboard = () => {
   const renderFormularioCRUD = () => {
     if (!mostrarForm || !puedeEditarTabla(vistaActiva)) return null;
 
+    const cuentaEnEdicion = editId && vistaActiva === 'usuarios' ? usuarios.find((u) => u.id === editId) : null;
+    const esCuentaPropia =
+      Boolean(cuentaEnEdicion) &&
+      (cuentaEnEdicion.username || '').toLowerCase() === operatorUser.toLowerCase();
+
     return (
       <div className="p-4 mb-4 border border-warning rounded-0 shadow" style={{ backgroundColor: '#1a1a1a' }}>
         <div className="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom border-secondary">
           <h5 className="mb-0 text-uppercase fw-bold" style={{ color: 'var(--tp-gold)', letterSpacing: '1px' }}>
-            {editId ? `Editar Registro #${editId}` : 'Nuevo Registro en PostgreSQL'}
+            {vistaActiva === 'usuarios'
+              ? editId
+                ? `Editar Cuenta #${editId}`
+                : 'Nueva Cuenta de Usuario (Admin / Operador)'
+              : editId
+              ? `Editar Registro #${editId}`
+              : 'Nuevo Registro en PostgreSQL'}
           </h5>
           <button
             type="button"
@@ -898,6 +1153,140 @@ const AdminDashboard = () => {
             <i className="bi bi-x-lg"></i>
           </button>
         </div>
+
+        {/* FORMULARIO CUENTAS DE USUARIO (SOLO ADMIN - TABLA auth_user DE DJANGO) */}
+        {vistaActiva === 'usuarios' && isAdmin && (
+          <form onSubmit={guardarUsuario}>
+            <div className="row g-3">
+              <div className="col-md-4">
+                <label className="small text-uppercase text-light opacity-75">Usuario (Login)</label>
+                <input
+                  type="text"
+                  autoComplete="off"
+                  placeholder="ej. operador2"
+                  className="form-control bg-black text-white border-secondary rounded-0"
+                  value={formData.username || ''}
+                  onChange={(e) => setFormData({ ...formData, username: e.target.value })}
+                  required
+                />
+              </div>
+
+              <div className="col-md-4">
+                <label className="small text-uppercase text-light opacity-75">Rol del Sistema</label>
+                <select
+                  className="form-select bg-black text-white border-secondary rounded-0"
+                  value={formData.role || 'operator'}
+                  onChange={(e) => setFormData({ ...formData, role: e.target.value })}
+                  disabled={esCuentaPropia}
+                >
+                  <option value="operator">Operador (Clientes, Reservas, Despacho)</option>
+                  <option value="admin">Administrador (Acceso Total + Django Admin)</option>
+                </select>
+                {esCuentaPropia && (
+                  <small className="text-warning d-block mt-1">
+                    No puedes quitarte privilegios de administrador en tu propia sesión.
+                  </small>
+                )}
+              </div>
+
+              <div className="col-md-4">
+                <label className="small text-uppercase text-light opacity-75">Estado de la Cuenta</label>
+                <select
+                  className="form-select bg-black text-white border-secondary rounded-0"
+                  value={String(formData.is_active !== false)}
+                  onChange={(e) => setFormData({ ...formData, is_active: e.target.value === 'true' })}
+                  disabled={esCuentaPropia}
+                >
+                  <option value="true">Activa (Puede iniciar sesión)</option>
+                  <option value="false">Inactiva (Acceso bloqueado)</option>
+                </select>
+                {esCuentaPropia && (
+                  <small className="text-warning d-block mt-1">
+                    No puedes desactivar tu propia cuenta activa.
+                  </small>
+                )}
+              </div>
+
+              <div className="col-md-4">
+                <label className="small text-uppercase text-light opacity-75">Nombre</label>
+                <input
+                  type="text"
+                  placeholder="Ej. María"
+                  className="form-control bg-black text-white border-secondary rounded-0"
+                  value={formData.first_name || ''}
+                  onChange={(e) => setFormData({ ...formData, first_name: e.target.value })}
+                />
+              </div>
+
+              <div className="col-md-4">
+                <label className="small text-uppercase text-light opacity-75">Apellido</label>
+                <input
+                  type="text"
+                  placeholder="Ej. González"
+                  className="form-control bg-black text-white border-secondary rounded-0"
+                  value={formData.last_name || ''}
+                  onChange={(e) => setFormData({ ...formData, last_name: e.target.value })}
+                />
+              </div>
+
+              <div className="col-md-4">
+                <label className="small text-uppercase text-light opacity-75">Correo Electrónico</label>
+                <input
+                  type="email"
+                  placeholder="usuario@wildlife.cl"
+                  className="form-control bg-black text-white border-secondary rounded-0"
+                  value={formData.email || ''}
+                  onChange={(e) => setFormData({ ...formData, email: e.target.value })}
+                />
+              </div>
+
+              <div className="col-md-6">
+                <label className="small text-uppercase text-light opacity-75">
+                  Contraseña {editId && <span className="text-warning">(opcional, dejar en blanco para conservar)</span>}
+                </label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder={editId ? '•••••••• (sin cambios)' : 'Mínimo 8 caracteres'}
+                  className="form-control bg-black text-white border-secondary rounded-0"
+                  value={formData.password || ''}
+                  onChange={(e) => setFormData({ ...formData, password: e.target.value })}
+                  required={!editId}
+                />
+              </div>
+
+              <div className="col-md-6">
+                <label className="small text-uppercase text-light opacity-75">Confirmar Contraseña</label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder="Repite la contraseña"
+                  className="form-control bg-black text-white border-secondary rounded-0"
+                  value={formData.password_confirm || ''}
+                  onChange={(e) => setFormData({ ...formData, password_confirm: e.target.value })}
+                  required={!editId || Boolean(formData.password)}
+                />
+              </div>
+            </div>
+
+            <small className="d-block mt-2" style={{ color: '#adb5bd' }}>
+              Estas cuentas corresponden directamente a la tabla de usuarios de Django (`auth_user`). Las contraseñas se validan y cifran en el backend.
+            </small>
+
+            <button
+              type="submit"
+              disabled={guardandoUsuario}
+              className="btn rounded-0 fw-bold text-uppercase mt-3 px-4"
+              style={{ backgroundColor: 'var(--tp-gold)', color: '#000' }}
+            >
+              {guardandoUsuario
+                ? 'Guardando...'
+                : editId
+                ? 'Guardar Cambios'
+                : 'Crear Cuenta'}
+            </button>
+          </form>
+        )}
 
         {/* FORMULARIO CLIENTES */}
         {vistaActiva === 'clientes' && (
@@ -1245,7 +1634,7 @@ const AdminDashboard = () => {
           </form>
         )}
 
-        {/* FORMULARIO VEHÍCULOS (CON CONSULTA PATENTE, MARCA, MODELO, AÑO Y CAPACIDAD AUTOMÁTICA) */}
+        {/* FORMULARIO VEHÍCULOS (SOLO ADMIN) */}
         {vistaActiva === 'vehiculos' && isAdmin && (
           <form onSubmit={(e) => guardarRegistro(e, 'vehiculos')}>
             <div className="row g-3">
@@ -1381,7 +1770,7 @@ const AdminDashboard = () => {
           </form>
         )}
 
-        {/* FORMULARIO CONDUCTORES (SOLO ADMIN - SIN CAMPO DISPONIBILIDAD Y CON VALIDACIÓN DE RUT CHILENO) */}
+        {/* FORMULARIO CONDUCTORES (SOLO ADMIN) */}
         {vistaActiva === 'conductores' && isAdmin && (
           <form onSubmit={(e) => guardarRegistro(e, 'conductores')}>
             <div className="row g-3">
@@ -1446,6 +1835,410 @@ const AdminDashboard = () => {
     );
   };
 
+  // --- RENDERIZADO VISTA INICIO (RESUMEN SOLO LECTURA) ---
+  const renderContenidoInicio = () => {
+    if (loading) {
+      return (
+        <div className="text-center py-5 border border-secondary" style={{ backgroundColor: '#181818' }}>
+          <div className="spinner-border" role="status" style={{ color: 'var(--tp-gold)' }}></div>
+          <p className="mt-3 text-light opacity-75 text-uppercase" style={{ letterSpacing: '1px' }}>Cargando resumen del sistema...</p>
+        </div>
+      );
+    }
+
+    const ultimasAsignaciones = [...asignaciones].sort((a, b) => (b.id || 0) - (a.id || 0)).slice(0, 5);
+    const ultimasReservas = [...reservas].sort((a, b) => (b.id || 0) - (a.id || 0)).slice(0, 5);
+    const alertasPreview = notificaciones.slice(0, 4);
+    const clientesPreview = [...clientes].sort((a, b) => (b.id || 0) - (a.id || 0)).slice(0, 4);
+    const tarifasPreview = tarifas.slice(0, 4);
+    const usuariosPreview = usuarios.slice(0, 4);
+
+    const vehDisponibles = vehiculos.filter((v) => getEstadoVehiculo(v) === 'DISPONIBLE').length;
+    const vehEnRuta = vehiculos.filter((v) => getEstadoVehiculo(v) === 'EN_RUTA').length;
+    const vehOtros = vehiculos.length - vehDisponibles - vehEnRuta;
+
+    const condDisponibles = conductores.filter((c) => (c.disponibilidad || 'DISPONIBLE') === 'DISPONIBLE').length;
+    const condEnRuta = conductores.filter((c) => c.disponibilidad === 'EN_RUTA').length;
+    const condOtros = conductores.length - condDisponibles - condEnRuta;
+
+    const despachosSinAsignar = asignaciones.filter((a) => !a.vehiculo || !a.conductor).length;
+    const pagosPendientes = asignaciones.filter((a) => a.estado_pago_90 !== 'PAGADO').length;
+
+    const totalAdmins = usuarios.filter((u) => u.role === 'admin' || u.is_superuser || u.is_staff).length;
+    const totalOperadores = usuarios.length - totalAdmins;
+
+    return (
+      <div className="d-flex flex-column gap-4">
+        {/* Aviso contextual de bienvenida */}
+        <div className="p-3 border border-secondary d-flex flex-wrap justify-content-between align-items-center gap-2" style={{ backgroundColor: '#161616' }}>
+          <div>
+            <span className="text-white fw-semibold d-block">
+              Bienvenido, {operatorDisplayName}
+            </span>
+            <small style={{ color: '#adb5bd' }}>
+              Vista de resumen general (solo lectura). Usa los botones de cada bloque para abrir su tabla y realizar operaciones.
+            </small>
+          </div>
+          <div className="d-flex gap-2 flex-wrap">
+            {despachosSinAsignar > 0 && (
+              <span className="badge rounded-0 bg-warning text-dark text-uppercase py-2 px-2">
+                {despachosSinAsignar} despacho(s) sin asignar
+              </span>
+            )}
+            {pagosPendientes > 0 && (
+              <span className="badge rounded-0 bg-secondary text-white text-uppercase py-2 px-2">
+                {pagosPendientes} saldo(s) 90% pendientes
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Fila 1: Despacho + Alertas */}
+        <div className="row g-4">
+          <div className="col-12 col-xl-7">
+            <div className="border border-secondary h-100 d-flex flex-column" style={{ backgroundColor: '#181818' }}>
+              <div className="p-3 border-bottom border-secondary d-flex justify-content-between align-items-center gap-2">
+                <h6 className="mb-0 text-uppercase fw-bold" style={{ color: 'var(--tp-gold)', letterSpacing: '1px' }}>
+                  <i className="bi bi-signpost-split me-2"></i>Despacho & Rutas ({asignaciones.length})
+                </h6>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline-warning rounded-0 text-uppercase fw-bold"
+                  style={{ fontSize: '0.72rem' }}
+                  onClick={() => cambiarTab('asignaciones')}
+                >
+                  Gestionar Despacho <i className="bi bi-arrow-right ms-1"></i>
+                </button>
+              </div>
+              <div className="table-responsive flex-grow-1">
+                <table className="table table-dark table-bordered border-secondary align-middle mb-0 small">
+                  <thead style={{ backgroundColor: '#0e0e0e' }}>
+                    <tr className="text-uppercase" style={{ color: '#adb5bd', fontSize: '0.72rem' }}>
+                      <th>Op</th>
+                      <th>Servicio / Fecha</th>
+                      <th>Vehículo</th>
+                      <th>Conductor</th>
+                      <th>Saldo 90%</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ultimasAsignaciones.length > 0 ? ultimasAsignaciones.map((a) => (
+                      <tr key={a.id}>
+                        <td className="fw-bold">#OP-{a.id}</td>
+                        <td>
+                          <span className="d-block text-white fw-semibold">{a.solicitud_detalles?.destino || `Reserva #${a.solicitud}`}</span>
+                          <span style={{ color: '#adb5bd' }}>
+                            {a.solicitud_detalles?.fecha_viaje ? formatDisplayDate(a.solicitud_detalles.fecha_viaje) : 'N/R'}
+                          </span>
+                        </td>
+                        <td>{a.vehiculo_patente || <span className="text-warning">Sin asignar</span>}</td>
+                        <td>{a.conductor_nombre || <span className="text-warning">Sin asignar</span>}</td>
+                        <td>
+                          <span className={`badge rounded-0 ${a.estado_pago_90 === 'PAGADO' ? 'bg-success' : 'bg-warning text-dark'}`}>
+                            {a.estado_pago_90 === 'PAGADO' ? 'PAGADO' : 'EN ESPERA'}
+                          </span>
+                        </td>
+                      </tr>
+                    )) : (
+                      <tr><td colSpan="5" className="text-center py-4 text-light opacity-75">Sin asignaciones registradas.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div className="col-12 col-xl-5">
+            <div className="border border-secondary h-100 d-flex flex-column" style={{ backgroundColor: '#181818' }}>
+              <div className="p-3 border-bottom border-secondary d-flex justify-content-between align-items-center gap-2">
+                <h6 className="mb-0 text-uppercase fw-bold" style={{ color: 'var(--tp-gold)', letterSpacing: '1px' }}>
+                  <i className="bi bi-bell me-2"></i>Alertas Activas ({notificaciones.length})
+                </h6>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline-warning rounded-0 text-uppercase fw-bold"
+                  style={{ fontSize: '0.72rem' }}
+                  onClick={() => cambiarTab('notificaciones')}
+                >
+                  Ver Alertas <i className="bi bi-arrow-right ms-1"></i>
+                </button>
+              </div>
+              <div className="p-3 d-flex flex-column gap-2 flex-grow-1">
+                {alertasPreview.length > 0 ? alertasPreview.map((n, idx) => (
+                  <div key={getNotifKey(n) || idx} className={`p-2 border border-${n.tipo || 'secondary'}`} style={{ backgroundColor: '#121212' }}>
+                    <div className="d-flex justify-content-between align-items-center mb-1">
+                      <span className={`badge rounded-0 bg-${n.tipo || 'warning'} text-uppercase`} style={{ fontSize: '0.65rem' }}>
+                        {n.categoria}
+                      </span>
+                    </div>
+                    <div className="small fw-bold text-white">{formatDatesInText(n.titulo)}</div>
+                    <div className="small text-light opacity-75">{formatDatesInText(n.mensaje)}</div>
+                  </div>
+                )) : (
+                  <div className="text-center py-5 text-light opacity-75 small">
+                    <i className="bi bi-check-circle fs-4 d-block mb-2 text-success"></i>
+                    No hay alertas activas en este momento.
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Fila 2: Reservas + Flota/Conductores */}
+        <div className="row g-4">
+          <div className="col-12 col-xl-7">
+            <div className="border border-secondary h-100 d-flex flex-column" style={{ backgroundColor: '#181818' }}>
+              <div className="p-3 border-bottom border-secondary d-flex justify-content-between align-items-center gap-2">
+                <h6 className="mb-0 text-uppercase fw-bold" style={{ color: 'var(--tp-gold)', letterSpacing: '1px' }}>
+                  <i className="bi bi-journal-bookmark me-2"></i>Reservas Recientes ({reservas.length})
+                </h6>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline-warning rounded-0 text-uppercase fw-bold"
+                  style={{ fontSize: '0.72rem' }}
+                  onClick={() => cambiarTab('reservas')}
+                >
+                  Gestionar Reservas <i className="bi bi-arrow-right ms-1"></i>
+                </button>
+              </div>
+              <div className="table-responsive flex-grow-1">
+                <table className="table table-dark table-bordered border-secondary align-middle mb-0 small">
+                  <thead style={{ backgroundColor: '#0e0e0e' }}>
+                    <tr className="text-uppercase" style={{ color: '#adb5bd', fontSize: '0.72rem' }}>
+                      <th>ID</th>
+                      <th>Cliente</th>
+                      <th>Destino</th>
+                      <th>Fecha</th>
+                      <th>Pax</th>
+                      <th>Estado</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ultimasReservas.length > 0 ? ultimasReservas.map((r) => (
+                      <tr key={r.id}>
+                        <td className="fw-bold">#{r.id}</td>
+                        <td>{r.cliente_detalles?.nombre || `Cliente #${r.cliente}`}</td>
+                        <td>{r.destino}</td>
+                        <td>{formatDisplayDate(r.fecha_viaje)}</td>
+                        <td>{r.cantidad_pasajeros}</td>
+                        <td>
+                          <span className={`badge rounded-0 ${r.estado_reserva === 'RESERVADO' ? 'bg-success' : 'bg-danger'}`}>
+                            {r.estado_reserva}
+                          </span>
+                        </td>
+                      </tr>
+                    )) : (
+                      <tr><td colSpan="6" className="text-center py-4 text-light opacity-75">Sin reservas registradas.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div className="col-12 col-xl-5">
+            <div className="d-flex flex-column gap-4 h-100">
+              {/* Flota */}
+              <div className="border border-secondary" style={{ backgroundColor: '#181818' }}>
+                <div className="p-3 border-bottom border-secondary d-flex justify-content-between align-items-center gap-2">
+                  <h6 className="mb-0 text-uppercase fw-bold" style={{ color: 'var(--tp-gold)', letterSpacing: '1px' }}>
+                    <i className="bi bi-truck me-2"></i>Flota Vehicular ({vehiculos.length})
+                  </h6>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline-warning rounded-0 text-uppercase fw-bold"
+                    style={{ fontSize: '0.72rem' }}
+                    onClick={() => cambiarTab('vehiculos')}
+                  >
+                    {isAdmin ? 'Gestionar' : 'Ver Tabla'} <i className="bi bi-arrow-right ms-1"></i>
+                  </button>
+                </div>
+                <div className="p-3 row g-2 text-center">
+                  <div className="col-4">
+                    <div className="p-2 border border-secondary bg-black">
+                      <div className="fs-4 fw-bold text-success">{vehDisponibles}</div>
+                      <small className="text-uppercase" style={{ fontSize: '0.66rem', color: '#adb5bd' }}>Disponibles</small>
+                    </div>
+                  </div>
+                  <div className="col-4">
+                    <div className="p-2 border border-secondary bg-black">
+                      <div className="fs-4 fw-bold text-warning">{vehEnRuta}</div>
+                      <small className="text-uppercase" style={{ fontSize: '0.66rem', color: '#adb5bd' }}>En Ruta</small>
+                    </div>
+                  </div>
+                  <div className="col-4">
+                    <div className="p-2 border border-secondary bg-black">
+                      <div className="fs-4 fw-bold text-danger">{vehOtros}</div>
+                      <small className="text-uppercase" style={{ fontSize: '0.66rem', color: '#adb5bd' }}>Mant. / No Disp.</small>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Conductores */}
+              <div className="border border-secondary flex-grow-1" style={{ backgroundColor: '#181818' }}>
+                <div className="p-3 border-bottom border-secondary d-flex justify-content-between align-items-center gap-2">
+                  <h6 className="mb-0 text-uppercase fw-bold" style={{ color: 'var(--tp-gold)', letterSpacing: '1px' }}>
+                    <i className="bi bi-person-vcard me-2"></i>Conductores ({conductores.length})
+                  </h6>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline-warning rounded-0 text-uppercase fw-bold"
+                    style={{ fontSize: '0.72rem' }}
+                    onClick={() => cambiarTab('conductores')}
+                  >
+                    {isAdmin ? 'Gestionar' : 'Ver Tabla'} <i className="bi bi-arrow-right ms-1"></i>
+                  </button>
+                </div>
+                <div className="p-3 row g-2 text-center">
+                  <div className="col-4">
+                    <div className="p-2 border border-secondary bg-black">
+                      <div className="fs-4 fw-bold text-success">{condDisponibles}</div>
+                      <small className="text-uppercase" style={{ fontSize: '0.66rem', color: '#adb5bd' }}>Disponibles</small>
+                    </div>
+                  </div>
+                  <div className="col-4">
+                    <div className="p-2 border border-secondary bg-black">
+                      <div className="fs-4 fw-bold text-warning">{condEnRuta}</div>
+                      <small className="text-uppercase" style={{ fontSize: '0.66rem', color: '#adb5bd' }}>En Ruta</small>
+                    </div>
+                  </div>
+                  <div className="col-4">
+                    <div className="p-2 border border-secondary bg-black">
+                      <div className="fs-4 fw-bold text-danger">{condOtros}</div>
+                      <small className="text-uppercase" style={{ fontSize: '0.66rem', color: '#adb5bd' }}>Lic. / No Disp.</small>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Fila 3: Clientes + Tarifas (+ Cuentas del Sistema solo para Admin) */}
+        <div className="row g-4">
+          <div className={`col-12 ${isAdmin ? 'col-lg-4' : 'col-lg-6'}`}>
+            <div className="border border-secondary h-100 d-flex flex-column" style={{ backgroundColor: '#181818' }}>
+              <div className="p-3 border-bottom border-secondary d-flex justify-content-between align-items-center gap-2">
+                <h6 className="mb-0 text-uppercase fw-bold" style={{ color: 'var(--tp-gold)', letterSpacing: '1px' }}>
+                  <i className="bi bi-people me-2"></i>Clientes ({clientes.length})
+                </h6>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline-warning rounded-0 text-uppercase fw-bold"
+                  style={{ fontSize: '0.72rem' }}
+                  onClick={() => cambiarTab('clientes')}
+                >
+                  Abrir <i className="bi bi-arrow-right ms-1"></i>
+                </button>
+              </div>
+              <div className="p-3 d-flex flex-column gap-2 flex-grow-1 small">
+                {clientesPreview.length > 0 ? clientesPreview.map((c) => (
+                  <div key={c.id} className="d-flex justify-content-between align-items-center border-bottom border-secondary pb-2">
+                    <div className="text-truncate me-2">
+                      <span className="text-white fw-semibold d-block text-truncate">{c.nombre}</span>
+                      <span style={{ color: '#adb5bd' }}>{c.nacionalidad}</span>
+                    </div>
+                    <span className="badge bg-secondary rounded-0">{c.origen}</span>
+                  </div>
+                )) : (
+                  <div className="text-light opacity-75 text-center py-3">Sin clientes registrados.</div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className={`col-12 ${isAdmin ? 'col-lg-4' : 'col-lg-6'}`}>
+            <div className="border border-secondary h-100 d-flex flex-column" style={{ backgroundColor: '#181818' }}>
+              <div className="p-3 border-bottom border-secondary d-flex justify-content-between align-items-center gap-2">
+                <h6 className="mb-0 text-uppercase fw-bold" style={{ color: 'var(--tp-gold)', letterSpacing: '1px' }}>
+                  <i className="bi bi-tags me-2"></i>Tarifas ({tarifas.length})
+                </h6>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline-warning rounded-0 text-uppercase fw-bold"
+                  style={{ fontSize: '0.72rem' }}
+                  onClick={() => cambiarTab('tarifas')}
+                >
+                  {isAdmin ? 'Gestionar' : 'Ver Tabla'} <i className="bi bi-arrow-right ms-1"></i>
+                </button>
+              </div>
+              <div className="p-3 d-flex flex-column gap-2 flex-grow-1 small">
+                {tarifasPreview.length > 0 ? tarifasPreview.map((t) => (
+                  <div key={t.id} className="d-flex justify-content-between align-items-center border-bottom border-secondary pb-2">
+                    <div className="text-truncate me-2">
+                      <span className="text-white fw-semibold d-block text-truncate">{t.servicio}</span>
+                      <span style={{ color: '#adb5bd' }}>{t.origen}</span>
+                    </div>
+                    <span className="badge bg-dark border border-secondary rounded-0">{t.categoria}</span>
+                  </div>
+                )) : (
+                  <div className="text-light opacity-75 text-center py-3">Sin tarifas registradas.</div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {isAdmin && (
+            <div className="col-12 col-lg-4">
+              <div className="border border-secondary h-100 d-flex flex-column" style={{ backgroundColor: '#181818' }}>
+                <div className="p-3 border-bottom border-secondary d-flex justify-content-between align-items-center gap-2">
+                  <h6 className="mb-0 text-uppercase fw-bold" style={{ color: 'var(--tp-gold)', letterSpacing: '1px' }}>
+                    <i className="bi bi-shield-lock me-2"></i>Cuentas ({usuarios.length})
+                  </h6>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline-warning rounded-0 text-uppercase fw-bold"
+                    style={{ fontSize: '0.72rem' }}
+                    onClick={() => cambiarTab('usuarios')}
+                  >
+                    Administrar <i className="bi bi-arrow-right ms-1"></i>
+                  </button>
+                </div>
+                <div className="p-3 d-flex flex-column gap-2 flex-grow-1 small">
+                  {errorUsuarios ? (
+                    <div className="text-warning small py-2">{errorUsuarios}</div>
+                  ) : (
+                    <>
+                      <div className="d-flex gap-2 mb-1">
+                        <span className="badge rounded-0 text-dark" style={{ backgroundColor: 'var(--tp-gold)' }}>
+                          {totalAdmins} Admin
+                        </span>
+                        <span className="badge rounded-0 bg-info text-dark">
+                          {totalOperadores} Operador
+                        </span>
+                      </div>
+                      {usuariosPreview.length > 0 ? usuariosPreview.map((u) => {
+                        const uAdmin = u.role === 'admin' || u.is_superuser || u.is_staff;
+                        return (
+                          <div key={u.id} className="d-flex justify-content-between align-items-center border-bottom border-secondary pb-2">
+                            <div className="text-truncate me-2">
+                              <span className="text-white fw-semibold d-block text-truncate">{u.username}</span>
+                              <span style={{ color: '#adb5bd' }}>{u.nombre_completo || u.email || 'Sin nombre'}</span>
+                            </div>
+                            <span
+                              className={`badge rounded-0 text-uppercase ${uAdmin ? 'text-dark' : 'bg-info text-dark'}`}
+                              style={{ backgroundColor: uAdmin ? 'var(--tp-gold)' : undefined, fontSize: '0.62rem' }}
+                            >
+                              {uAdmin ? 'Admin' : 'Operador'}
+                            </span>
+                          </div>
+                        );
+                      }) : (
+                        <div className="text-light opacity-75 text-center py-3">Sin cuentas cargadas.</div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   // --- RENDERIZADO DE TABLAS ---
   const renderContenidoTabla = () => {
     if (loading) {
@@ -1460,6 +2253,117 @@ const AdminDashboard = () => {
     const q = busqueda.toLowerCase();
 
     switch (vistaActiva) {
+      case 'usuarios': {
+        if (!isAdmin) {
+          return (
+            <div className="p-5 text-center text-light opacity-75">
+              No tienes permisos para administrar cuentas de usuario.
+            </div>
+          );
+        }
+
+        if (errorUsuarios) {
+          return (
+            <div className="p-4 text-center">
+              <div className="alert alert-warning rounded-0 mb-3" role="alert">
+                <i className="bi bi-exclamation-triangle me-2"></i>{errorUsuarios}
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-warning rounded-0 text-uppercase fw-bold"
+                onClick={cargarTodo}
+              >
+                <i className="bi bi-arrow-clockwise me-1"></i>Reintentar
+              </button>
+            </div>
+          );
+        }
+
+        const usuariosFiltrados = usuarios.filter((u) =>
+          (u.username || '').toLowerCase().includes(q) ||
+          (u.nombre_completo || '').toLowerCase().includes(q) ||
+          (u.first_name || '').toLowerCase().includes(q) ||
+          (u.last_name || '').toLowerCase().includes(q) ||
+          (u.email || '').toLowerCase().includes(q) ||
+          (u.role || '').toLowerCase().includes(q)
+        );
+
+        return (
+          <div className="table-responsive">
+            <table className="table table-dark table-hover table-bordered border-secondary rounded-0 align-middle mb-0">
+              <thead style={{ backgroundColor: '#0a0a0a' }}>
+                <tr className="text-uppercase small" style={{ color: 'var(--tp-gold)', letterSpacing: '1px' }}>
+                  <th>ID</th>
+                  <th>Usuario</th>
+                  <th>Nombre Completo</th>
+                  <th>Correo</th>
+                  <th>Rol</th>
+                  <th>Estado</th>
+                  <th>Último Acceso</th>
+                  <th>Acciones</th>
+                </tr>
+              </thead>
+              <tbody>
+                {usuariosFiltrados.length > 0 ? usuariosFiltrados.map((u) => {
+                  const uAdmin = u.role === 'admin' || u.is_superuser || u.is_staff;
+                  const esMia = (u.username || '').toLowerCase() === operatorUser.toLowerCase();
+                  return (
+                    <tr key={u.id}>
+                      <td className="fw-bold">#{u.id}</td>
+                      <td>
+                        <span className="fw-bold text-white">{u.username}</span>
+                        {esMia && (
+                          <span className="badge bg-secondary rounded-0 ms-2 text-uppercase" style={{ fontSize: '0.6rem' }}>
+                            Tu sesión
+                          </span>
+                        )}
+                      </td>
+                      <td>{u.nombre_completo || [u.first_name, u.last_name].filter(Boolean).join(' ') || 'N/R'}</td>
+                      <td className="small">{u.email || 'N/R'}</td>
+                      <td>
+                        <span
+                          className={`badge rounded-0 text-uppercase ${uAdmin ? 'text-dark' : 'bg-info text-dark'}`}
+                          style={{ backgroundColor: uAdmin ? 'var(--tp-gold)' : undefined }}
+                        >
+                          {uAdmin ? 'ADMIN' : 'OPERADOR'}
+                        </span>
+                      </td>
+                      <td>
+                        <span className={`badge rounded-0 ${u.is_active ? 'bg-success' : 'bg-danger'}`}>
+                          {u.is_active ? 'ACTIVA' : 'INACTIVA'}
+                        </span>
+                      </td>
+                      <td className="small" style={{ color: '#adb5bd' }}>
+                        {formatDisplayDateTime(u.last_login)}
+                      </td>
+                      <td>
+                        <button
+                          className="btn btn-sm btn-outline-warning rounded-0 me-1"
+                          onClick={() => abrirEditar(u)}
+                          title="Editar cuenta"
+                        >
+                          <i className="bi bi-pencil"></i>
+                        </button>
+                        <button
+                          className="btn btn-sm btn-outline-danger rounded-0"
+                          onClick={() => eliminarUsuario(u)}
+                          disabled={esMia}
+                          title={esMia ? 'No puedes eliminar tu propia cuenta activa' : 'Eliminar cuenta'}
+                        >
+                          <i className="bi bi-trash"></i>
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                }) : (
+                  <tr><td colSpan="8" className="text-center py-4 text-light opacity-75">No se encontraron cuentas de usuario.</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        );
+      }
+
       case 'notificaciones':
         return (
           <div className="p-3 row g-3">
@@ -1903,6 +2807,7 @@ const AdminDashboard = () => {
   ];
 
   const titulosVista = {
+    inicio: 'Resumen General del Panel',
     asignaciones: 'Despacho y Asignación Operativa',
     reservas: 'Gestión de Solicitudes de Reserva',
     clientes: 'Directorio de Clientes',
@@ -1910,6 +2815,7 @@ const AdminDashboard = () => {
     tarifas: 'Tarifario Oficial de Servicios',
     vehiculos: 'Control de Flota Vehicular',
     conductores: 'Plantilla de Conductores',
+    usuarios: 'Gestión de Cuentas (Admin / Operador)',
   };
 
   return (
@@ -1918,7 +2824,6 @@ const AdminDashboard = () => {
       data-bs-theme="dark"
       style={{ minHeight: '100vh', backgroundColor: '#121212', colorScheme: 'dark' }}
     >
-      
       {/* SIDEBAR */}
       <aside className="d-flex flex-column border-end border-secondary" style={{ width: '280px', backgroundColor: '#0a0a0a', flexShrink: 0 }}>
         <div className="p-4 border-bottom border-secondary">
@@ -1940,11 +2845,33 @@ const AdminDashboard = () => {
             </span>
           </div>
           <small className="d-block" style={{ fontSize: '0.72rem', color: '#adb5bd' }}>
-            {isAdmin ? 'Acceso CRUD total habilitado' : 'CRUD en Clientes y Reservas'}
+            {isAdmin ? 'Acceso CRUD total + Cuentas' : 'CRUD en Clientes, Reservas y Despacho'}
           </small>
         </div>
 
         <div className="px-3 py-4 flex-grow-1 overflow-auto">
+          <div className="text-uppercase fw-bold px-2 mb-2" style={{ fontSize: '0.68rem', color: '#adb5bd', letterSpacing: '1.5px' }}>
+            Principal
+          </div>
+          <ul className="nav flex-column mb-4">
+            <li className="nav-item mb-1">
+              <button
+                onClick={() => cambiarTab('inicio')}
+                className="btn w-100 text-start rounded-0 d-flex align-items-center justify-content-between py-2 px-3"
+                style={{
+                  backgroundColor: vistaActiva === 'inicio' ? '#1c1c1c' : 'transparent',
+                  color: vistaActiva === 'inicio' ? 'var(--tp-gold)' : '#e0e0e0',
+                  borderLeft: vistaActiva === 'inicio' ? '3px solid var(--tp-gold)' : '3px solid transparent',
+                  fontWeight: vistaActiva === 'inicio' ? '700' : '500',
+                  fontSize: '0.88rem',
+                  transition: 'all 0.2s ease',
+                }}
+              >
+                <span><i className="bi bi-house-door me-3"></i>Inicio</span>
+              </button>
+            </li>
+          </ul>
+
           <div className="text-uppercase fw-bold px-2 mb-2" style={{ fontSize: '0.68rem', color: '#adb5bd', letterSpacing: '1.5px' }}>
             Operaciones Diarias
           </div>
@@ -1978,7 +2905,7 @@ const AdminDashboard = () => {
           <div className="text-uppercase fw-bold px-2 mb-2" style={{ fontSize: '0.68rem', color: '#adb5bd', letterSpacing: '1.5px' }}>
             Catálogo & Recursos
           </div>
-          <ul className="nav flex-column">
+          <ul className={`nav flex-column ${isAdmin ? 'mb-4' : ''}`}>
             {menuCatalogoFlota.map(item => {
               const activo = vistaActiva === item.id;
               return (
@@ -2004,6 +2931,33 @@ const AdminDashboard = () => {
               );
             })}
           </ul>
+
+          {/* Sección exclusiva para Administradores */}
+          {isAdmin && (
+            <>
+              <div className="text-uppercase fw-bold px-2 mb-2" style={{ fontSize: '0.68rem', color: '#adb5bd', letterSpacing: '1.5px' }}>
+                Administración
+              </div>
+              <ul className="nav flex-column">
+                <li className="nav-item mb-1">
+                  <button
+                    onClick={() => cambiarTab('usuarios')}
+                    className="btn w-100 text-start rounded-0 d-flex align-items-center justify-content-between py-2 px-3"
+                    style={{
+                      backgroundColor: vistaActiva === 'usuarios' ? '#1c1c1c' : 'transparent',
+                      color: vistaActiva === 'usuarios' ? 'var(--tp-gold)' : '#e0e0e0',
+                      borderLeft: vistaActiva === 'usuarios' ? '3px solid var(--tp-gold)' : '3px solid transparent',
+                      fontWeight: vistaActiva === 'usuarios' ? '700' : '500',
+                      fontSize: '0.88rem',
+                      transition: 'all 0.2s ease',
+                    }}
+                  >
+                    <span><i className="bi bi-shield-lock me-3"></i>Cuentas y Roles</span>
+                  </button>
+                </li>
+              </ul>
+            </>
+          )}
         </div>
 
         <div className="p-3 border-top border-secondary">
@@ -2019,7 +2973,6 @@ const AdminDashboard = () => {
 
       {/* ÁREA DE CONTENIDO PRINCIPAL */}
       <main className="flex-grow-1 p-4 p-lg-5 text-light overflow-auto">
-
         {errorConexion && (
           <div className="alert alert-danger rounded-0 d-flex justify-content-between align-items-center mb-4" role="alert">
             <span><i className="bi bi-wifi-off me-2"></i>{errorConexion}</span>
@@ -2028,42 +2981,67 @@ const AdminDashboard = () => {
             </button>
           </div>
         )}
-        
-        {/* Tarjetas KPI Superiores */}
+
+        {/* Tarjetas KPI Superiores (clicables para ir a su módulo) */}
         <div className="row g-3 mb-4">
           <div className="col-6 col-xl-3">
-            <div className="p-3 border border-secondary" style={{ backgroundColor: '#181818' }}>
+            <button
+              type="button"
+              onClick={() => cambiarTab('reservas')}
+              className="p-3 border border-secondary w-100 text-start"
+              style={{ backgroundColor: '#181818' }}
+            >
               <small className="text-uppercase d-block" style={{ fontSize: '0.72rem', letterSpacing: '1px', color: '#adb5bd' }}>Reservas Totales</small>
               <span className="fs-3 fw-bold text-white">{reservas.length}</span>
-            </div>
+            </button>
           </div>
           <div className="col-6 col-xl-3">
-            <div className="p-3 border border-secondary" style={{ backgroundColor: '#181818' }}>
+            <button
+              type="button"
+              onClick={() => cambiarTab('notificaciones')}
+              className="p-3 border border-secondary w-100 text-start"
+              style={{ backgroundColor: '#181818' }}
+            >
               <small className="text-uppercase d-block" style={{ fontSize: '0.72rem', letterSpacing: '1px', color: '#adb5bd' }}>Alertas Activas</small>
               <span className="fs-3 fw-bold text-danger">{notificaciones.length}</span>
-            </div>
+            </button>
           </div>
           <div className="col-6 col-xl-3">
-            <div className="p-3 border border-secondary" style={{ backgroundColor: '#181818' }}>
+            <button
+              type="button"
+              onClick={() => cambiarTab('vehiculos')}
+              className="p-3 border border-secondary w-100 text-start"
+              style={{ backgroundColor: '#181818' }}
+            >
               <small className="text-uppercase d-block" style={{ fontSize: '0.72rem', letterSpacing: '1px', color: '#adb5bd' }}>Vehículos en Flota</small>
               <span className="fs-3 fw-bold" style={{ color: 'var(--tp-gold)' }}>{vehiculos.length}</span>
-            </div>
+            </button>
           </div>
           <div className="col-6 col-xl-3">
-            <div className="p-3 border border-secondary" style={{ backgroundColor: '#181818' }}>
+            <button
+              type="button"
+              onClick={() => cambiarTab('conductores')}
+              className="p-3 border border-secondary w-100 text-start"
+              style={{ backgroundColor: '#181818' }}
+            >
               <small className="text-uppercase d-block" style={{ fontSize: '0.72rem', letterSpacing: '1px', color: '#adb5bd' }}>Conductores</small>
               <span className="fs-3 fw-bold text-success">{conductores.length}</span>
-            </div>
+            </button>
           </div>
         </div>
 
-        {/* Cabecera de Tabla + Buscador + Botón Crear */}
+        {/* Cabecera de Vista + Buscador + Botón Crear */}
         <div className="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-4 pb-3 border-bottom border-secondary">
           <div>
             <h3 className="fw-bold text-uppercase text-white mb-1" style={{ letterSpacing: '1px' }}>
               {titulosVista[vistaActiva]}
             </h3>
-            {!puedeEditarTabla(vistaActiva) && vistaActiva !== 'notificaciones' && (
+            {vistaActiva === 'inicio' && (
+              <span className="badge bg-dark border border-secondary rounded-0 text-uppercase" style={{ fontSize: '0.68rem', color: '#adb5bd' }}>
+                <i className="bi bi-eye me-1"></i>Resumen de Solo Lectura
+              </span>
+            )}
+            {vistaActiva !== 'inicio' && !puedeEditarTabla(vistaActiva) && vistaActiva !== 'notificaciones' && (
               <span className="badge bg-secondary rounded-0 text-uppercase" style={{ fontSize: '0.68rem' }}>
                 <i className="bi bi-eye me-1"></i>Vista de Solo Lectura (Rol Operador)
               </span>
@@ -2071,25 +3049,42 @@ const AdminDashboard = () => {
           </div>
 
           <div className="d-flex gap-2 flex-wrap">
-            {vistaActiva !== 'notificaciones' && (
-              <input
-                type="text"
-                className="form-control form-control-sm bg-black text-white border-secondary rounded-0"
-                style={{ width: '240px' }}
-                placeholder="Filtrar registros..."
-                value={busqueda}
-                onChange={(e) => setBusqueda(e.target.value)}
-              />
-            )}
-
-            {['clientes', 'reservas', 'tarifas', 'vehiculos', 'conductores'].includes(vistaActiva) && puedeEditarTabla(vistaActiva) && (
+            {vistaActiva === 'inicio' ? (
               <button
-                className="btn btn-sm rounded-0 fw-bold text-uppercase px-3"
-                style={{ backgroundColor: 'var(--tp-gold)', color: '#000', letterSpacing: '0.5px' }}
-                onClick={() => abrirCrear()}
+                type="button"
+                className="btn btn-sm btn-outline-light rounded-0 fw-bold text-uppercase px-3"
+                style={{ letterSpacing: '0.5px' }}
+                onClick={cargarTodo}
+                disabled={loading}
               >
-                <i className="bi bi-plus-lg me-1"></i>Nuevo Registro
+                <i className="bi bi-arrow-clockwise me-1"></i>Actualizar Resumen
               </button>
+            ) : (
+              <>
+                {vistaActiva !== 'notificaciones' && (
+                  <input
+                    type="text"
+                    className="form-control form-control-sm bg-black text-white border-secondary rounded-0"
+                    style={{ width: '240px' }}
+                    placeholder="Filtrar registros..."
+                    value={busqueda}
+                    onChange={(e) => setBusqueda(e.target.value)}
+                  />
+                )}
+
+                {['clientes', 'reservas', 'tarifas', 'vehiculos', 'conductores', 'usuarios'].includes(vistaActiva) &&
+                  puedeEditarTabla(vistaActiva) &&
+                  !(vistaActiva === 'usuarios' && errorUsuarios) && (
+                    <button
+                      className="btn btn-sm rounded-0 fw-bold text-uppercase px-3"
+                      style={{ backgroundColor: 'var(--tp-gold)', color: '#000', letterSpacing: '0.5px' }}
+                      onClick={() => abrirCrear()}
+                    >
+                      <i className="bi bi-plus-lg me-1"></i>
+                      {vistaActiva === 'usuarios' ? 'Nueva Cuenta' : 'Nuevo Registro'}
+                    </button>
+                  )}
+              </>
             )}
           </div>
         </div>
@@ -2097,11 +3092,14 @@ const AdminDashboard = () => {
         {/* Formulario dinámico de Creación / Edición */}
         {renderFormularioCRUD()}
 
-        {/* Tabla Activa */}
-        <div className="border border-secondary" style={{ backgroundColor: '#181818' }}>
-          {renderContenidoTabla()}
-        </div>
-
+        {/* Contenido Principal: Resumen de Inicio o Tabla Activa */}
+        {vistaActiva === 'inicio' ? (
+          renderContenidoInicio()
+        ) : (
+          <div className="border border-secondary" style={{ backgroundColor: '#181818' }}>
+            {renderContenidoTabla()}
+          </div>
+        )}
       </main>
     </div>
   );
